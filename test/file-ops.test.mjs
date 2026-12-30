@@ -257,6 +257,7 @@ assert.ok(explorer.includes('%2C') && explorer.includes('%3D'), 'Explorer 目标
 
 const fakeEditor = path.join(fixtureRoot, 'My Editor.exe')
 await fs.writeFile(fakeEditor, '', 'utf8')
+if (process.platform !== 'win32') await fs.chmod(fakeEditor, 0o755)
 const editorService = createFileOpsService(ctx, {
   indexService,
   externalEditorPath: fakeEditor,
