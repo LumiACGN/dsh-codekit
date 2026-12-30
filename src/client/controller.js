@@ -470,7 +470,10 @@ export function createController({
       editorManager.setDarkMode(editorDarkMode)
     }
     for (const instance of terminalInstances.values()) {
-      try { instance.setDark?.(editorDarkMode) } catch { /* 忽略已销毁实例 */ }
+      try {
+        if (typeof instance.setDarkMode === 'function') instance.setDarkMode(editorDarkMode)
+        else if (typeof instance.setDark === 'function') instance.setDark(editorDarkMode)
+      } catch { /* 忽略已销毁实例 */ }
     }
   }
 
@@ -4619,6 +4622,10 @@ export function createController({
 
   function registerTerminalInstance(sessionId, instance) {
     terminalInstances.set(sessionId, instance)
+    try {
+      if (typeof instance.setDarkMode === 'function') instance.setDarkMode(editorDarkMode)
+      else if (typeof instance.setDark === 'function') instance.setDark(editorDarkMode)
+    } catch { /* 忽略已销毁实例 */ }
     const pending = terminalPendingWrites.get(sessionId)
     if (typeof pending === 'string' && pending.length > 0) {
       terminalPendingWrites.delete(sessionId)
@@ -4914,6 +4921,7 @@ export function createController({
     getEditorManager: () => editorManager,
     setEditorLocale,
     setDarkMode,
+    isDarkMode: () => editorDarkMode,
     loadQuickOpenRuntime,
     getState: store.getState,
     subscribe: store.subscribe,

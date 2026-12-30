@@ -51,7 +51,7 @@ export function createPrimitives(React, rawPrimitives = null) {
       focusable: 'false',
       fill: 'none',
       stroke: 'currentColor',
-      strokeWidth: 1.4,
+      strokeWidth: 1.5,
       strokeLinecap: 'round',
       strokeLinejoin: 'round',
     }, ...children)
@@ -252,6 +252,20 @@ export function createPrimitives(React, rawPrimitives = null) {
         h('rect', { key: 'a', x: 1.8, y: 2.6, width: 12.4, height: 10.8, rx: 2 }),
         h('path', { key: 'b', d: 'M5.8 2.6v10.8' }),
       ])
+    },
+    more(size = 14) {
+      return h('svg', {
+        width: size,
+        height: size,
+        viewBox: '0 0 16 16',
+        'aria-hidden': true,
+        focusable: 'false',
+        fill: 'currentColor',
+      },
+      h('circle', { key: 'a', cx: 3.5, cy: 8, r: 1.25 }),
+      h('circle', { key: 'b', cx: 8, cy: 8, r: 1.25 }),
+      h('circle', { key: 'c', cx: 12.5, cy: 8, r: 1.25 }),
+      )
     },
   }
 

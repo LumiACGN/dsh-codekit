@@ -243,12 +243,23 @@ export function localeCodeOf(locale) {
 export function detectDarkMode() {
   try {
     if (typeof document !== 'undefined') {
+      const body = document.body
       const root = document.documentElement
-      const attr = root?.getAttribute?.('data-theme') || root?.getAttribute?.('data-color-scheme')
+      if (body?.hasAttribute?.('data-ds-dark-theme')) return true
+      const themeSource = root?.getAttribute?.('data-ds-theme-source')
+      if (themeSource === 'dark') return true
+      if (themeSource === 'light') return false
+      if (themeSource === 'system' && typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+        return window.matchMedia('(prefers-color-scheme: dark)').matches
+      }
+      const attr = root?.getAttribute?.('data-theme')
+        || root?.getAttribute?.('data-color-scheme')
+        || body?.getAttribute?.('data-theme')
+        || body?.getAttribute?.('data-color-scheme')
       if (attr === 'dark') return true
       if (attr === 'light') return false
-      if (root?.classList?.contains?.('dark')) return true
-      if (root?.classList?.contains?.('light')) return false
+      if (root?.classList?.contains?.('dark') || body?.classList?.contains?.('dark')) return true
+      if (root?.classList?.contains?.('light') || body?.classList?.contains?.('light')) return false
     }
     if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
       return window.matchMedia('(prefers-color-scheme: dark)').matches

@@ -23,7 +23,7 @@ export function createTerminalDrawer(React, { Icons, PortalMenu }) {
       const host = hostRef.current
       if (host === null || runtime === null) return undefined
       const instance = runtime.createTerminalInstance(host, {
-        dark: detectDarkMode(),
+        dark: typeof controller.isDarkMode === 'function' ? controller.isDarkMode() : detectDarkMode(),
         onData: data => controller.sendTerminalInput(session.sessionId, data),
         onResize: size => { void controller.resizeTerminalSession(session.sessionId, size.cols, size.rows) },
         onCopy: text => { void controller.copyText(text) },

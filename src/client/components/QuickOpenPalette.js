@@ -458,7 +458,11 @@ export function createQuickOpenPalette(React, { Icons, FileIcon }) {
     }, content),
     h('div', { className: 'dck-quick-footer' },
       h('span', { className: 'dck-quick-status' }, statusParts.join(' · ')),
-      h('span', { className: 'dck-quick-keys' }, t('quickKeysHint')),
+      h('span', { className: 'dck-quick-keys' },
+        h('span', { className: 'dck-quick-key-item' }, h('kbd', { className: 'dck-kbd-mini' }, '↑↓'), t('quickKeySelect')),
+        h('span', { className: 'dck-quick-key-item' }, h('kbd', { className: 'dck-kbd-mini' }, 'Enter'), t('quickKeyOpen')),
+        h('span', { className: 'dck-quick-key-item' }, h('kbd', { className: 'dck-kbd-mini' }, 'Esc'), t('quickKeyClose')),
+      ),
     ),
     ))
   }

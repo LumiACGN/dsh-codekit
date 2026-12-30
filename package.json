@@ -1,6 +1,6 @@
 {
   "name": "@lumiacgn/dsh-codekit",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "description": "Ultra-light single-active conversation right split-pane code workbench (CodeKit) for DeepSeek Harness: scoped workspace file explorer, Add to Chat (@path:line) references, context menu, inline create/rename, trash-safe delete, isolated per-workspace path index, quick open, streaming search and scoped replace, inline Git Blame, file history, minimal integrated terminal, lazy grammar chunks, and safe saves with zero runtime dependencies.",
   "type": "module",
   "author": "LumiACGN",

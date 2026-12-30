@@ -19,6 +19,8 @@ import {
   replaceSingleInText,
   workspaceMatchesFilters,
 } from '../src/host/search-core.js'
+import { STYLES } from '../src/client/styles.js'
+import { detectDarkMode } from '../src/client/utils.js'
 
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const source = fs.readFileSync(path.join(packageRoot, 'client.js'), 'utf8')
@@ -163,7 +165,7 @@ const fakeTerminalRuntime = {
       clear() { inst.cleared += 1 },
       fit() {},
       focus() {},
-      setDark(next) { inst.dark = Boolean(next) },
+      setDarkMode(next) { inst.dark = Boolean(next) },
       dispose() { inst.disposed = true },
     }
     fakeTerminalInstances.push(inst)
@@ -2192,15 +2194,31 @@ const classNames = allElements.flatMap(item => (typeof item.props?.className ===
 const byClass = name => allElements.filter(item => typeof item.props?.className === 'string' && item.props.className.split(/\s+/u).includes(name))
 
 assert.ok(byClass('dck-root').length === 1)
-for (const className of ['dck-header', 'dck-activity', 'dck-sidebar', 'dck-resizer', 'dck-editor', 'dck-tabs', 'dck-crumbs', 'dck-editor-host', 'dck-save-btn', 'dck-tab-active']) {
+for (const className of ['dck-header', 'dck-seg', 'dck-sidebar', 'dck-resizer', 'dck-editor', 'dck-tabs', 'dck-crumbs', 'dck-editor-host', 'dck-save-btn', 'dck-tab-active']) {
   assert.ok(byClass(className).length > 0, `界面应包含 .${className}`)
 }
-assert.equal(byClass('dck-act').length, 2, 'Activity Bar 只能有两个切换图标')
+assert.equal(byClass('dck-activity').length, 0, '已移除独立左侧活动栏')
+assert.equal(byClass('dck-seg-btn').length, 2, '侧栏顶部分段切换应只有文件/搜索两项')
 assert.deepEqual(
-  byClass('dck-act').map(item => item.props.title),
+  byClass('dck-seg-btn').map(item => item.props.title),
   ['资源管理器', '全局搜索'],
 )
-assert.ok(text.includes('资源管理器'))
+assert.ok(text.includes('文件') && text.includes('搜索'))
+{
+  const expActions = byClass('dck-sidebar-actions')[0]
+  assert.ok(expActions, '资源管理器头部应有操作按钮组')
+  const expButtons = []
+  walk(expActions, item => {
+    if (item.type === 'button' && typeof item.props?.className === 'string' && item.props.className.split(/\s+/u).includes('dck-tool')) {
+      expButtons.push(item)
+    }
+  })
+  assert.deepEqual(
+    expButtons.map(item => item.props.title),
+    ['新建文件', '新建文件夹', '更多操作'],
+    '资源管理器头部应精简为 3 个常驻按钮',
+  )
+}
 assert.ok(text.includes('Alpha'))
 assert.ok(text.includes('README.md'))
 assert.ok(text.includes('src') && text.includes('index.js'))
@@ -2264,12 +2282,16 @@ assert.ok(classNames.includes('dck-ficon'), '应渲染统一文件图标容器 .
 assert.equal(classNames.includes('dck-ficon-js'), false, '不应再保留彩色贴纸徽标 .dck-ficon-js')
 const styleText = textOf(allElements.find(item => item.type === 'style'))
 for (const token of [
-  'var(--dsw-alias-bg-base',
-  'var(--dsw-alias-bg-layer-1',
   'var(--dsw-alias-label-primary',
-  'var(--dsw-alias-border-l1',
-  'var(--dsw-alias-interactive-bg-hover',
+  'var(--dsw-alias-label-secondary',
+  'var(--dsw-alias-label-tertiary',
+  'var(--dsw-alias-state-business-primary',
   'var(--dsw-alias-state-error-primary',
+  'body[data-ds-dark-theme] .dck-root',
+  '--dck-elevated:',
+  '--dck-mask:',
+  '--dck-active-line:',
+  '--dck-scroll-thumb:',
 ]) {
   assert.ok(styleText.includes(token), `样式应使用主题令牌 ${token}`)
 }
@@ -4886,6 +4908,74 @@ assert.equal(fakeTerminalCloses.includes('term-1'), true, 'dispose() 必须关�
   else delete fakeDocument.hidden
   delete globalThis.navigator
   dtCtrl.dispose()
+}
+
+// ---------------------------------------------------------------- 视觉精修与暗色终端回归测试
+{
+  assert.equal(/backdrop-filter\s*:/iu.test(STYLES), false, 'STYLES 不应包含耗 GPU 的 backdrop-filter')
+  assert.equal(/\.dck-activity\b/u.test(STYLES), false, 'STYLES 不应保留已移除的 .dck-activity')
+
+  // detectDarkMode：优先识别 DSH body[data-ds-dark-theme] 与 html[data-ds-theme-source]
+  const prevDoc = globalThis.document
+  const prevWin = globalThis.window
+  const makeEl = (attrs = {}, classes = []) => ({
+    hasAttribute: name => name in attrs,
+    getAttribute: name => (name in attrs ? attrs[name] : null),
+    classList: { contains: cls => classes.includes(cls) },
+  })
+  globalThis.window = { matchMedia: () => ({ matches: false }) }
+  globalThis.document = {
+    body: makeEl({ 'data-ds-dark-theme': '' }),
+    documentElement: makeEl(),
+  }
+  assert.equal(detectDarkMode(), true, '应识别 body[data-ds-dark-theme] 为暗色模式')
+
+  globalThis.document = {
+    body: makeEl(),
+    documentElement: makeEl({ 'data-ds-theme-source': 'light' }),
+  }
+  assert.equal(detectDarkMode(), false, '应识别 data-ds-theme-source=light 为浅色模式')
+
+  globalThis.document = {
+    body: makeEl(),
+    documentElement: makeEl({ 'data-ds-theme-source': 'dark' }),
+  }
+  assert.equal(detectDarkMode(), true, '应识别 data-ds-theme-source=dark 为暗色模式')
+
+  globalThis.document = {
+    body: makeEl(),
+    documentElement: makeEl({ 'data-theme': 'dark' }),
+  }
+  assert.equal(detectDarkMode(), true, '无 DSH 标记时仍应兼容 data-theme=dark')
+
+  globalThis.window = { matchMedia: () => ({ matches: true }) }
+  globalThis.document = {
+    body: makeEl(),
+    documentElement: makeEl({ 'data-ds-theme-source': 'system' }),
+  }
+  assert.equal(detectDarkMode(), true, 'data-ds-theme-source=system 应跟随 matchMedia')
+
+  globalThis.document = prevDoc
+  globalThis.window = prevWin
+
+  // controller.setDarkMode 必须通过 setDarkMode 同步已挂载的终端实例，且新注册实例立即对齐当前主题
+  const termDarkInst = {
+    dark: false,
+    writes: [],
+    write(data) { termDarkInst.writes.push(data) },
+    setDarkMode(next) { termDarkInst.dark = Boolean(next) },
+    dispose() {},
+  }
+  controller.setDarkMode(true)
+  assert.equal(controller.isDarkMode(), true)
+  controller.registerTerminalInstance('term-theme-test', termDarkInst)
+  assert.equal(termDarkInst.dark, true, '新注册终端应立即同步当前暗色主题')
+  controller.setDarkMode(false)
+  assert.equal(termDarkInst.dark, false, '切换回浅色应同步更新已挂载终端')
+  controller.setDarkMode(true)
+  assert.equal(termDarkInst.dark, true, '切换至暗色应同步更新已挂载终端')
+  controller.unregisterTerminalInstance('term-theme-test')
+  controller.setDarkMode(false)
 }
 
 console.log('client: 全部断言通过')

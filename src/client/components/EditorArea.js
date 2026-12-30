@@ -65,7 +65,7 @@ export function createEditorComponents(React, { Icons, FileIcon }) {
             : tab.path.split('/').join(' › ')
         return h('div', {
           key: tab.id,
-          className: `dck-tab${active ? ' dck-tab-active' : ''}`,
+          className: `dck-tab${active ? ' dck-tab-active' : ''}${dirty ? ' dck-tab-dirty' : ''}`,
           role: 'tab',
           'aria-selected': active,
           tabIndex: active ? 0 : -1,
@@ -88,26 +88,28 @@ export function createEditorComponents(React, { Icons, FileIcon }) {
         },
         isHistory ? Icons.history(14) : h(FileIcon, { name: tab.name, size: 15 }),
         h('span', { className: 'dck-tab-name' }, tab.name),
-        dirty
-          ? h('span', {
-            className: 'dck-dirty-dot',
-            role: 'img',
-            title: t('unsaved'),
-            'aria-label': t('unsaved'),
-          })
-          : null,
-        h('button', {
-          type: 'button',
-          className: 'dck-tab-close',
-          title: t('closeTab'),
-          'aria-label': `${t('closeTab')} ${tab.name}`,
-          onMouseDown: event => event.stopPropagation(),
-          onKeyDown: event => event.stopPropagation(),
-          onClick: event => {
-            event.stopPropagation()
-            controller.closeTab(tab.id)
-          },
-        }, Icons.close(11)),
+        h('span', { className: 'dck-tab-action' },
+          dirty
+            ? h('span', {
+              className: 'dck-dirty-dot',
+              role: 'img',
+              title: t('unsaved'),
+              'aria-label': t('unsaved'),
+            })
+            : null,
+          h('button', {
+            type: 'button',
+            className: 'dck-tab-close',
+            title: t('closeTab'),
+            'aria-label': `${t('closeTab')} ${tab.name}`,
+            onMouseDown: event => event.stopPropagation(),
+            onKeyDown: event => event.stopPropagation(),
+            onClick: event => {
+              event.stopPropagation()
+              controller.closeTab(tab.id)
+            },
+          }, Icons.close(11)),
+        ),
         )
       }),
     )
