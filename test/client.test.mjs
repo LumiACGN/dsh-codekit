@@ -23,6 +23,21 @@ import {
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const source = fs.readFileSync(path.join(packageRoot, 'client.js'), 'utf8')
 const panelSource = fs.readFileSync(path.join(packageRoot, 'client.panel.js'), 'utf8')
+const devtoolsChunkRequests = []
+let insertedQuotes = []
+let setDraftCalls = 0
+let allowInsertQuote = true
+const devtoolsChunkRegistration = (() => {
+  let registration = null
+  new Function('window', fs.readFileSync(path.join(packageRoot, 'client.devtools.js'), 'utf8'))({
+    __ModuleLoader__: { load(value) { registration = value } },
+  })
+  return registration
+})()
+const builtDevtoolsRuntime = devtoolsChunkRegistration.factory(() => {
+  throw new Error('client.devtools.js 不应加载外部模块')
+})
+
 const searchChunkRegistration = (() => {
   let registration = null
   new Function('window', fs.readFileSync(path.join(packageRoot, 'client.search.js'), 'utf8'))({
@@ -1191,6 +1206,10 @@ fakeRequire.async = async specifier => {
   if (specifier === './client.editor.js') return fakeEditorRuntime
   if (specifier === './client.search.js') return builtSearchRuntime
   if (specifier === './client.terminal.js') return fakeTerminalRuntime
+  if (specifier === './client.devtools.js') {
+    devtoolsChunkRequests.push(specifier)
+    return builtDevtoolsRuntime
+  }
   throw new Error(`unexpected editor chunk ${specifier}`)
 }
 const plugin = captured.factory(fakeRequire)
@@ -1265,6 +1284,12 @@ const fakeCtx = {
             lastAddedReferences.push({ chatId: bindingCtx.sessionId, items })
             return true
           },
+          insertQuote(text, summary) {
+            if (!allowInsertQuote) return false
+            insertedQuotes.push({ chatId: bindingCtx.sessionId, text, summary })
+            return true
+          },
+          setDraft() { setDraftCalls += 1 },
           focus() { focusInputCalls += 1 },
           submit() { submitInputCalls += 1 },
         }
@@ -1294,7 +1319,36 @@ assert.equal(enDictionary.panel, 'Code Workbench')
 assert.equal(rightTabRegistrations.length, 1, '应注册右侧分屏标签页')
 assert.equal(rightTabRegistrations[0].kind, 'codekit')
 assert.equal(rightTabRegistrations[0].keepMounted, false)
+assert.equal(rightTabRegistrations[0].guide[0].order, 5, '代码工作台应排在工作区文件 (order: 10) 之上')
+assert.equal(rightTabRegistrations[0].guide[0].commandId, 'codekit.open')
 assert.equal(rightTabRegistrations[0].title(), '代码工作台')
+// 验证原生快捷键 Alt + \ 注册及打开行为
+{
+  const registeredCmds = []
+  const openedTabs = []
+  const scCtx = {
+    ...fakeCtx,
+    sidebarRight: {
+      commandTarget: () => ({ sessionId: 'chat-1', host: 'dock', paneId: 'p1' }),
+      openTabFromTarget: (kind, target) => openedTabs.push({ kind, target }),
+    },
+    shortcuts: { register(cmd) { registeredCmds.push(cmd); return () => {} } },
+    inject(deps, cb) { if (deps.includes('shortcuts')) cb(scCtx); return () => {} },
+    effect(cb) { cb(); return () => {} },
+    sidebarRightTabs: { register() { return () => {} } },
+    slots: { inject(_n, cb) { cb(); return () => {} }, register() { return () => {} } },
+  }
+  captured.factory(fakeRequire).apply(scCtx)
+  const openCmd = registeredCmds.find(item => item.id === 'codekit.open')
+  assert.ok(openCmd, '应向 DSH shortcuts 注册 codekit.open 命令')
+  assert.deepEqual(openCmd.defaults['desktop:windows'], { code: 'Backslash', modifiers: ['alt'] })
+  assert.deepEqual(openCmd.defaults['desktop:macos'], { code: 'Backslash', modifiers: ['alt'] })
+  const resolved = openCmd.resolve({ target: null, region: 'page', modal: null })
+  assert.equal(resolved.status, 'handled')
+  resolved.run()
+  assert.equal(openedTabs.length, 1)
+  assert.equal(openedTabs[0].kind, 'codekit')
+}
 assert.equal(registrations.some(item => item.options.name === 'sidebar.panellist' || item.options.name === 'main'), false, '不得注册旧左侧全局入口或 main')
 assert.deepEqual(
   registrations.map(item => `${item.options.name}#${item.options.key ?? item.options.id}`),
@@ -2158,10 +2212,10 @@ const sidebar = byClass('dck-sidebar')[0]
 assert.equal(sidebar.props.style.width, '320px')
 const quickTrigger = byClass('dck-quick').find(item => item.type === 'button')
 assert.ok(quickTrigger, '顶部快速搜索框应是可点击按钮')
-assert.equal(textOf(quickTrigger), '快速搜索定位文件…Ctrl P')
+assert.equal(textOf(quickTrigger), '快速搜索定位文件…Alt P')
 assert.equal(quickTrigger.props['aria-haspopup'], 'dialog')
 assert.equal(quickTrigger.props['aria-expanded'], false)
-assert.equal(quickTrigger.props['aria-keyshortcuts'], 'Control+P Meta+P')
+assert.equal(quickTrigger.props['aria-keyshortcuts'], 'Alt+P')
 assert.ok(String(quickTrigger.props.title).includes('文件名:行号'))
 assert.equal(byClass('dck-quick-soon').length, 0, '不再显示“即将开放”占位')
 const tabs = allElements.filter(item => item.type === 'div' && item.props.role === 'tab')
@@ -3275,6 +3329,10 @@ fakeRequire2.async = async specifier => {
   if (specifier === './client.quickopen.js') return fakeQuickOpenRuntime
   if (specifier === './client.search.js') return builtSearchRuntime
   if (specifier === './client.terminal.js') return fakeTerminalRuntime
+  if (specifier === './client.devtools.js') {
+    devtoolsChunkRequests.push(specifier)
+    return builtDevtoolsRuntime
+  }
   throw new Error(`unexpected chunk ${specifier}`)
 }
 const plugin2 = shellChunk2.factory(fakeRequire2)
@@ -3388,17 +3446,17 @@ const findPaletteNode = tree => {
 
 let prevented = false
 keydownHandlers[0]({
-  ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, key: 'p',
+  ctrlKey: false, metaKey: false, altKey: true, shiftKey: false, code: 'KeyP', key: 'p',
   target: { tagName: 'BODY' },
   preventDefault() { prevented = true },
 })
-assert.equal(prevented, true, 'Ctrl+P 应阻止浏览器默认打印行为')
-assert.equal(focusLog.length, 0, 'Ctrl+P 应先打开悬浮面板，由面板挂载后聚焦输入框')
+assert.equal(prevented, true, 'Alt+P 应打开 Quick Open 并阻止默认行为')
+assert.equal(focusLog.length, 0, 'Alt+P 应先打开悬浮面板，由面板挂载后聚焦输入框')
 hookCursor = 0
 pendingEffects = []
 let treeWithPalette = renderCodekit2()
 let paletteNode = findPaletteNode(treeWithPalette)
-assert.ok(paletteNode, 'Ctrl+P 应渲染 QuickOpenPalette')
+assert.ok(paletteNode, 'Alt+P 应渲染 QuickOpenPalette')
 const findQuickTrigger = tree => {
   let found = null
   const visit = value => {
@@ -3437,21 +3495,21 @@ paletteNode.props.inputRef.current = quickInputMock
 prevented = false
 focusLog.length = 0
 keydownHandlers[0]({
-  ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, key: 'p',
+  ctrlKey: false, metaKey: false, altKey: true, shiftKey: false, code: 'KeyP', key: 'p',
   target: { tagName: 'BODY' },
   preventDefault() { prevented = true },
 })
-assert.equal(prevented, true, '面板已打开时 Ctrl+P 应保持打开并聚焦输入框')
+assert.equal(prevented, true, '面板已打开时 Alt+P 应保持打开并聚焦输入框')
 assert.deepEqual(focusLog, ['focus', 'select'])
 
 prevented = false
 focusLog.length = 0
 keydownHandlers[0]({
-  ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, key: 'p',
+  ctrlKey: false, metaKey: false, altKey: true, shiftKey: false, code: 'KeyP', key: 'p',
   target: { tagName: 'INPUT' },
   preventDefault() { prevented = true },
 })
-assert.equal(prevented, false, '焦点在 CodeKit 之外的输入框时不应抢占 Ctrl+P')
+assert.equal(prevented, false, '焦点在 CodeKit 之外的输入框时不应抢占 Alt+P')
 assert.equal(focusLog.length, 0)
 
 const originalGetClientRects = rootMock.getClientRects
@@ -3459,11 +3517,11 @@ rootMock.getClientRects = () => []
 prevented = false
 focusLog.length = 0
 keydownHandlers[0]({
-  ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, key: 'p',
+  ctrlKey: false, metaKey: false, altKey: true, shiftKey: false, code: 'KeyP', key: 'p',
   target: { tagName: 'BODY' },
   preventDefault() { prevented = true },
 })
-assert.equal(prevented, false, '面板隐藏时不应响应 Ctrl+P')
+assert.equal(prevented, false, '面板隐藏时不应响应 Alt+P')
 assert.equal(focusLog.length, 0)
 rootMock.getClientRects = originalGetClientRects
 
@@ -3480,11 +3538,11 @@ assert.equal(focusLog.length, 0)
 prevented = false
 focusLog.length = 0
 keydownHandlers[0]({
-  ctrlKey: false, metaKey: true, altKey: false, shiftKey: false, key: 'P',
+  ctrlKey: false, metaKey: false, altKey: true, shiftKey: false, code: 'KeyP', key: 'P',
   target: { tagName: 'BODY' },
   preventDefault() { prevented = true },
 })
-assert.equal(prevented, true, 'macOS 的 Cmd+P 也应生效')
+assert.equal(prevented, true, 'Alt+P（大写）也应生效')
 assert.deepEqual(focusLog, ['focus', 'select'])
 
 paletteNode.props.onClose()
@@ -4644,6 +4702,190 @@ assert.equal(fakeTerminalCloses.includes('term-1'), true, 'dispose() 必须关�
 
   lc.dispose()
   void lcPanel
+}
+
+// ------------------------------------------------------------ 轻量文本转换工具集（冷启动零加载、胶囊复用、原地替换、insertQuote、定时器与关窗清理）
+{
+  const dtBootRequestsBefore = devtoolsChunkRequests.length
+  const dtInserted = []
+  let dtSetDraftCalls = 0
+  let dtAllowQuote = true
+  const dtCopied = []
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: { clipboard: { async writeText(text) { dtCopied.push(text) } } },
+  })
+  const dtRuntime = panelModule.createPanelRuntime({
+    React: fakeReact,
+    primitives: null,
+    requireAsync: fakeRequire2.async,
+    locale: fakeCtx.locale,
+    notify: null,
+    insertChatText(cid, text, summary) {
+      if (!dtAllowQuote) return false
+      dtInserted.push({ chatId: cid, text, summary })
+      focusInputCalls += 1
+      return true
+    },
+  })
+  const dtCtrl = dtRuntime.controller
+  const dtSt = dtCtrl.getState
+  activeSessionWorkspaceId = 'ws-a'
+  dtCtrl.syncContext({ visible: true, chatId: 'chat-1', workspacePath: 'D:/work/alpha' })
+  await settle()
+  await settle()
+  assert.equal(devtoolsChunkRequests.length, dtBootRequestsBefore, '冷启动不得加载 client.devtools.js')
+  assert.equal(dtSt().devtools.open, false)
+
+  // 编辑器右键「文本转换 >」原地替换 + .json 无选区整篇格式化
+  const jsonFilePath = 'config.json'
+  files.set(fileKey('ws-a', jsonFilePath), { kind: 'text', text: '{"b":1,"a":2}', size: 13 })
+  mtimes.set(fileKey('ws-a', jsonFilePath), nextMtime)
+  nextMtime += 1000
+  await dtCtrl.openFile({ kind: 'file', workspaceId: 'ws-a', path: jsonFilePath, name: jsonFilePath })
+  const dtMgr = dtCtrl.getEditorManager()
+  const jsonTabId = fileKey('ws-a', jsonFilePath)
+  // 补齐 fake editor 的 replaceSelectionText / getSelectionLineRange
+  dtMgr.getSelectionLineRange = () => ({ hasSelection: false, fromLine: 1, toLine: 1 })
+  dtMgr.replaceSelectionText = (id, replacement) => {
+    dtMgr.setText(id, replacement)
+    return true
+  }
+  assert.equal(await dtCtrl.runEditorTransform('json-format', jsonTabId), true)
+  assert.equal(dtMgr.getRawText(jsonTabId), '{\n  "b": 1,\n  "a": 2\n}')
+  assert.ok(devtoolsChunkRequests.length > dtBootRequestsBefore, '首次触发文本转换才按需加载 client.devtools.js')
+
+  // 打开浮窗 & 发送到对话（走 insertQuote，绝不 setDraft/submit；不可用时降级复制 + Toast）
+  dtAllowQuote = true
+  await dtCtrl.openDevtools({ tab: 'php', initialInput: 'a:1:{s:1:"k";s:6:"中文";}' })
+  assert.equal(dtSt().devtools.open, true)
+  assert.equal(dtSt().devtools.tab, 'php')
+  assert.equal(await dtCtrl.sendDevtoolsOutputToChat('{"k":"中文"}', 'PHP 序列化'), true)
+  assert.equal(dtInserted.length, 1)
+  assert.equal(dtInserted[0].chatId, 'chat-1')
+  assert.equal(dtInserted[0].text, '{"k":"中文"}')
+  assert.equal(dtSetDraftCalls, 0)
+  assert.equal(submitInputCalls, 0)
+
+  // insertQuote 不可用时降级复制到剪贴板并 Toast
+  dtAllowQuote = false
+  assert.equal(await dtCtrl.sendDevtoolsOutputToChat('fallback-output', 'JSON'), false)
+  assert.equal(dtCopied.at(-1), 'fallback-output')
+  assert.ok(dtSt().toasts.at(-1)?.text.includes('已复制到剪贴板'))
+
+  // 关窗即清空大字符串引用并卸载状态
+  dtCtrl.closeDevtools()
+  assert.equal(dtSt().devtools.open, false)
+  assert.equal(dtSt().devtools.initialInput, '')
+
+  // 选区胶囊复用：嗅探 10 位时间戳（不加载 devtools chunk），直接追加预览
+  const sniffsBefore = devtoolsChunkRequests.length
+  const capOut = panelModule.createPanelRuntime({ React: fakeReact, primitives: null, requireAsync: fakeRequire2.async, locale: fakeCtx.locale })
+  const capCtrl = capOut.controller
+  const { createEditorComponents } = await import('../src/client/components/EditorArea.js')
+  const { createPrimitives } = await import('../src/client/primitives.js')
+  const capEd = createEditorComponents(fakeReact, createPrimitives(fakeReact, null))
+  const capTree = capEd.SelectionCapsule({
+    capsule: {
+      tabId: 't1',
+      relativePath: 'src/index.js',
+      fromLine: 1,
+      toLine: 1,
+      rect: { left: 100, top: 100, bottom: 118 },
+      text: '1735567560',
+      sniff: { kind: 'timestamp', tab: 'timestamp', preview: '2024-12-30 22:06:00', copyValue: '2024-12-30 22:06:00' },
+    },
+    controller: capCtrl,
+    t: k => zhDictionary[k] ?? panelModule.DICTIONARIES.zh[k] ?? k,
+  })
+  const capEls = []
+  walk(capTree, el => capEls.push(el))
+  assert.ok(capEls.some(el => hasPaneClass(el, 'dck-capsule-preview') && textOf(el) === '2024-12-30 22:06:00'))
+  assert.equal(devtoolsChunkRequests.length, sniffsBefore, '胶囊嗅探不得加载 client.devtools.js')
+  capCtrl.dispose()
+
+  // DevtoolsModal 时间戳 1s setInterval 严格生命周期验证
+  let intervalsStarted = 0
+  let intervalsCleared = 0
+  const savedSetInterval = globalThis.setInterval
+  const savedClearInterval = globalThis.clearInterval
+  const origDocHidden = Object.getOwnPropertyDescriptor(fakeDocument, 'hidden')
+  const docVisListeners = new Set()
+  const origDocAdd = fakeDocument.addEventListener
+  const origDocRem = fakeDocument.removeEventListener
+  fakeDocument.addEventListener = (type, fn, cap) => {
+    if (type === 'visibilitychange') docVisListeners.add(fn)
+    return origDocAdd(type, fn, cap)
+  }
+  fakeDocument.removeEventListener = (type, fn, cap) => {
+    if (type === 'visibilitychange') docVisListeners.delete(fn)
+    return origDocRem(type, fn, cap)
+  }
+  Object.defineProperty(fakeDocument, 'hidden', { configurable: true, value: false })
+  globalThis.setInterval = () => { intervalsStarted += 1; return 9000 + intervalsStarted }
+  globalThis.clearInterval = () => { intervalsCleared += 1 }
+  // 通过 src/client/devtools/DevtoolsModal.js + hook harness 验证 1s interval 创建与销毁
+  const { createDevtoolsModal } = await import('../src/client/devtools/DevtoolsModal.js')
+  const dtHookState = { hooks: [] }
+  let dtHookIdx = 0
+  let dtEffects = []
+  const dtReact = {
+    createElement: fakeReact.createElement,
+    Fragment: fakeReact.Fragment,
+    useState(init) {
+      const i = dtHookIdx++
+      if (i >= dtHookState.hooks.length) dtHookState.hooks.push({ value: typeof init === 'function' ? init() : init })
+      return [dtHookState.hooks[i].value, next => { dtHookState.hooks[i].value = typeof next === 'function' ? next(dtHookState.hooks[i].value) : next }]
+    },
+    useRef(init) {
+      const i = dtHookIdx++
+      if (i >= dtHookState.hooks.length) dtHookState.hooks.push({ current: init })
+      return dtHookState.hooks[i]
+    },
+    useEffect(fn, deps) {
+      const i = dtHookIdx++
+      const prev = dtHookState.hooks[i]
+      const changed = !prev || !deps || !prev.deps || deps.length !== prev.deps.length || deps.some((v, idx) => !Object.is(v, prev.deps[idx]))
+      dtHookState.hooks[i] = { deps, cleanup: prev?.cleanup }
+      if (changed) dtEffects.push({ i, fn, oldCleanup: prev?.cleanup })
+    },
+  }
+  const prevGlobalDoc = globalThis.document
+  globalThis.document = fakeDocument
+  const { DevtoolsModal } = createDevtoolsModal(dtReact, { Icons: createPrimitives(fakeReact, null).Icons })
+  const runDtEffects = () => {
+    const list = dtEffects
+    dtEffects = []
+    for (const item of list) {
+      if (typeof item.oldCleanup === 'function') item.oldCleanup()
+      dtHookState.hooks[item.i].cleanup = item.fn()
+    }
+  }
+  dtHookIdx = 0
+  DevtoolsModal({ open: true, initialTab: 'timestamp', initialInput: '', t: k => k, localeCode: 'zh' })
+  runDtEffects()
+  assert.equal(intervalsStarted, 1, '打开时间戳 Tab 应启动 1 个 1s 定时器')
+  // 切换 visibility hidden 应立即停止定时器
+  Object.defineProperty(fakeDocument, 'hidden', { configurable: true, value: true })
+  for (const fn of [...docVisListeners]) fn()
+  assert.equal(intervalsCleared, 1, '页面隐藏时必须立即 clearInterval')
+  // 恢复可见重新启动
+  Object.defineProperty(fakeDocument, 'hidden', { configurable: true, value: false })
+  for (const fn of [...docVisListeners]) fn()
+  assert.equal(intervalsStarted, 2)
+  // 卸载/关窗 cleanup 必须 clearInterval
+  for (const h of dtHookState.hooks) { if (typeof h?.cleanup === 'function') h.cleanup() }
+  assert.equal(intervalsCleared, 2, '关窗/卸载时必须 clearInterval')
+
+  globalThis.document = prevGlobalDoc
+  globalThis.setInterval = savedSetInterval
+  globalThis.clearInterval = savedClearInterval
+  fakeDocument.addEventListener = origDocAdd
+  fakeDocument.removeEventListener = origDocRem
+  if (origDocHidden) Object.defineProperty(fakeDocument, 'hidden', origDocHidden)
+  else delete fakeDocument.hidden
+  delete globalThis.navigator
+  dtCtrl.dispose()
 }
 
 console.log('client: 全部断言通过')

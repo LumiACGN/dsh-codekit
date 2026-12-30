@@ -8,13 +8,13 @@ A lightweight code workbench inside the DeepSeek Harness conversation right spli
 - **Ultra-low memory**: Only one active runtime exists at a time. Switching workspaces keeps unsaved drafts while releasing old editors, indexes, and terminals; unbound chats render a zero-listener empty state; hiding sleeps heavy resources automatically.
 - **Add to Chat (`Ctrl+L`)**: Floating selection capsule, `Ctrl+L`, and context menus insert `@path/to/file.php:12-38` (`@"dir name/file.php":12-38` for paths with spaces) into the chat input and focus it—never auto-submitting.
 - **Zero runtime deps, lazy by default**: Under 8 KiB entry shell. CodeMirror 6, terminal, syntax grammars, Quick Open, and search helpers load on demand with no background `fs.watch`.
-- **Focused dev tools**: Lazy file tree (create, rename, trash-safe delete), `Ctrl+P` Quick Open, streaming search & replace, single-line inline Git Blame, paginated File History tabs, and a terminal-only bottom drawer.
+- **Focused dev tools**: Lazy file tree (create, rename, trash-safe delete), `Alt+P` Quick Open (plus `>tools` command mode), `Alt+T` lightweight text transform toolkit (JSON, PHP serialize/unserialize, Unix timestamp, URL/Base64/Unicode with inline capsule preview & right-click in-place transforms), streaming search & replace, single-line inline Git Blame, paginated File History tabs, and a terminal-only bottom drawer.
 
 ## Getting Started
 
 1. Install and enable `@lumiacgn/dsh-codekit`.
 2. Open the right split-pane in a workspace-bound conversation and select **Code Workbench**.
-3. Press `Ctrl+P` to jump to a file, `Ctrl+L` to cite selected lines into chat, and `Ctrl+S` to save.
+3. Press `Alt+P` to jump to a file, `Ctrl+L` to cite selected lines into chat, `Alt+T` to open text transforms, and `Ctrl+S` to save.
 
 ## Security Guarantees
 

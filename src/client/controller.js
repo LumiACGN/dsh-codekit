@@ -6,6 +6,7 @@
 
 import { apiStreamRequest } from './api.js'
 import { formatChatReference } from './chat-reference.js'
+import { detectPasteRoute, sniffSelectionText } from './text-sniff.js'
 import {
   SLEEP_IDLE_MS,
   WORKSPACE_SNAPSHOT_LRU_LIMIT,
@@ -169,6 +170,7 @@ export function createController({
   initialLocale = 'zh',
   notify = null,
   insertChatReference = null,
+  insertChatText = null,
   sleepIdleMs = SLEEP_IDLE_MS,
 }) {
   const storedWidth = storageGet(PREF_WIDTH)
@@ -246,6 +248,15 @@ export function createController({
     contextMenu: null,
     editorContextMenu: null,
     selectionCapsule: null,
+    devtools: {
+      open: false,
+      tab: 'json',
+      subMode: 'url',
+      initialInput: '',
+      loading: false,
+      error: null,
+      autoRoute: true,
+    },
     inlineEdit: null,
     pendingDelete: null,
     toasts: [],
@@ -322,6 +333,10 @@ export function createController({
   let editorDarkMode = detectDarkMode()
   let editorRuntimePromise = null
   let quickOpenRuntimePromise = null
+  let devtoolsRuntimePromise = null
+  let devtoolsRuntimeModule = null
+  let selectionSniffTimer = null
+  let selectionSniffSeq = 0
   let searchRuntimePromise = null
   let terminalRuntimePromise = null
   let terminalRuntimeModule = null
@@ -377,6 +392,31 @@ export function createController({
         throw error
       })
     return quickOpenRuntimePromise
+  }
+
+  function loadDevtoolsRuntime() {
+    if (devtoolsRuntimeModule !== null) return Promise.resolve(devtoolsRuntimeModule)
+    if (devtoolsRuntimePromise !== null) return devtoolsRuntimePromise
+    if (typeof requireAsync !== 'function') return Promise.reject(new Error('文本转换模块加载不可用'))
+    devtoolsRuntimePromise = Promise.resolve()
+      .then(() => requireAsync('./client.devtools.js'))
+      .then(mod => {
+        devtoolsRuntimeModule = mod
+        return mod
+      })
+      .catch(error => {
+        devtoolsRuntimePromise = null
+        throw error
+      })
+    return devtoolsRuntimePromise
+  }
+
+  function clearSelectionSniffTimer() {
+    selectionSniffSeq += 1
+    if (selectionSniffTimer !== null) {
+      clearTimeout(selectionSniffTimer)
+      selectionSniffTimer = null
+    }
   }
 
   function loadSearchRuntime() {
@@ -681,6 +721,7 @@ export function createController({
 
   function handleSelectionChange(payload) {
     if (disposed || payload === null || typeof payload !== 'object') return
+    clearSelectionSniffTimer()
     if (payload.empty === true || payload.id !== store.getState().activeTabId) {
       if (store.getState().selectionCapsule !== null) store.setState({ selectionCapsule: null })
       return
@@ -690,6 +731,7 @@ export function createController({
       if (store.getState().selectionCapsule !== null) store.setState({ selectionCapsule: null })
       return
     }
+    const text = typeof payload.text === 'string' && payload.text.length > 0 ? payload.text : null
     store.setState({
       selectionCapsule: {
         tabId: tab.id,
@@ -697,12 +739,145 @@ export function createController({
         fromLine: payload.fromLine,
         toLine: payload.toLine,
         rect: payload.rect,
+        text,
+        sniff: null,
       },
     })
+    if (text !== null && payload.tooLong !== true) {
+      const seq = selectionSniffSeq
+      const timer = setTimeout(() => {
+        if (disposed || seq !== selectionSniffSeq) return
+        selectionSniffTimer = null
+        const cur = store.getState().selectionCapsule
+        if (cur === null || cur.tabId !== tab.id || cur.text !== text) return
+        const sniff = sniffSelectionText(text)
+        if (sniff !== null) {
+          store.setState({ selectionCapsule: { ...cur, sniff } })
+        }
+      }, 100)
+      timer.unref?.()
+      selectionSniffTimer = timer
+    }
   }
 
   function dismissSelectionCapsule() {
+    clearSelectionSniffTimer()
     if (store.getState().selectionCapsule !== null) store.setState({ selectionCapsule: null })
+  }
+
+  function openDevtools({ tab = null, subMode = null, initialInput = '', useSelection = false } = {}) {
+    if (disposed) return Promise.resolve(false)
+    closeEditorContextMenu()
+    closeTreeContextMenu()
+    dismissSelectionCapsule()
+    let input = typeof initialInput === 'string' ? initialInput : ''
+    if (!input && useSelection) {
+      const selected = getEditorSelection()
+      if (selected.length > 0 && selected.length <= 2 * 1024 * 1024) input = selected
+    }
+    const route = input.length > 0 && tab === null ? detectPasteRoute(input) : null
+    const targetTab = tab ?? route?.tab ?? 'json'
+    const targetSub = subMode ?? route?.subMode ?? 'url'
+    store.setState(prev => ({
+      devtools: {
+        ...prev.devtools,
+        open: true,
+        tab: targetTab,
+        subMode: targetSub,
+        initialInput: input,
+        loading: devtoolsRuntimeModule === null,
+        error: null,
+      },
+    }))
+    return loadDevtoolsRuntime()
+      .then(() => {
+        if (disposed || !store.getState().devtools.open) return false
+        store.setState(prev => ({ devtools: { ...prev.devtools, loading: false, error: null } }))
+        return true
+      })
+      .catch(error => {
+        if (disposed || !store.getState().devtools.open) return false
+        store.setState(prev => ({
+          devtools: { ...prev.devtools, loading: false, error: errorText(error) },
+        }))
+        return false
+      })
+  }
+
+  function closeDevtools() {
+    store.setState(prev => ({
+      devtools: {
+        ...prev.devtools,
+        open: false,
+        initialInput: '',
+        loading: false,
+        error: null,
+      },
+    }))
+  }
+
+  function setDevtoolsAutoRoute(enabled) {
+    store.setState(prev => ({
+      devtools: { ...prev.devtools, autoRoute: Boolean(enabled) },
+    }))
+  }
+
+  async function sendDevtoolsOutputToChat(text, title = '') {
+    if (disposed || typeof text !== 'string' || text.length === 0) return false
+    const chatId = store.getState().activeChatId
+    let inserted = false
+    if (typeof insertChatText === 'function' && chatId) {
+      try {
+        inserted = insertChatText(chatId, text, title ? { title } : undefined) === true
+      } catch {
+        inserted = false
+      }
+    }
+    if (inserted) {
+      flashFileNotice(t('dtSentToChat'), 'success')
+      return true
+    }
+    await copyText(text, t('dtCopiedFallback'))
+    return false
+  }
+
+  async function runEditorTransform(actionId, explicitTabId = null) {
+    if (disposed) return false
+    const state = store.getState()
+    const targetId = explicitTabId ?? state.activeTabId
+    if (!targetId) return false
+    const tab = state.tabs.find(item => item.id === targetId)
+    if (tab === undefined || tab.kind === 'history') return false
+    closeEditorContextMenu()
+    if (actionId === 'open-devtools') {
+      const sel = editorManager?.getSelectedText?.(targetId) ?? ''
+      return openDevtools({ initialInput: sel, useSelection: false })
+    }
+    const file = state.files[targetId]
+    if (tab.kind === 'revision' || file?.readOnly === true) {
+      flashFileNotice(t('readOnly'), 'error')
+      return false
+    }
+    const isJsonFile = /\.(json|jsonc)$/iu.test(tab.name || tab.path || '')
+    const canWholeDoc = (actionId === 'json-format' || actionId === 'json-minify') && isJsonFile
+    const range = editorManager?.getSelectionLineRange?.(targetId) ?? { hasSelection: false }
+    const selected = range.hasSelection ? (editorManager?.getSelectedText?.(targetId) ?? '') : ''
+    const wholeDoc = !range.hasSelection && canWholeDoc
+    if (!wholeDoc && selected.length === 0) {
+      flashFileNotice(t('dtNoSelection'), 'error')
+      return false
+    }
+    const sourceText = wholeDoc ? (editorManager?.getRawText?.(targetId) ?? '') : selected
+    try {
+      const mod = await loadDevtoolsRuntime()
+      const result = mod.applyInPlaceTransform(actionId, sourceText)
+      const ok = editorManager?.replaceSelectionText?.(targetId, result, { wholeDocument: wholeDoc }) === true
+      if (ok) flashFileNotice(t('dtTransformApplied'), 'success')
+      return ok
+    } catch (error) {
+      flashFileNotice(errorText(error), 'error')
+      return false
+    }
   }
 
   function openEditorContextMenu(tabId, position) {
@@ -3252,6 +3427,13 @@ export function createController({
       selectionCapsule: null,
       editorContextMenu: null,
       contextMenu: null,
+      devtools: {
+        ...prev.devtools,
+        open: false,
+        initialInput: '',
+        loading: false,
+        error: null,
+      },
       inlineEdit: null,
       pendingClose: null,
       pendingDelete: null,
@@ -4623,6 +4805,13 @@ export function createController({
     openEditorContextMenu,
     closeEditorContextMenu,
     dismissSelectionCapsule,
+    openDevtools,
+    closeDevtools,
+    setDevtoolsAutoRoute,
+    sendDevtoolsOutputToChat,
+    runEditorTransform,
+    loadDevtoolsRuntime,
+    getDevtoolsRuntime: () => devtoolsRuntimeModule,
     boot,
     refresh,
     dispose,

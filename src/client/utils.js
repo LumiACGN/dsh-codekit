@@ -219,6 +219,16 @@ export function shortcutLabel(key = 'P') {
   }
 }
 
+export function altShortcutLabel(key = 'P') {
+  try {
+    if (typeof navigator === 'undefined') return `Alt ${key}`
+    const platform = `${navigator.platform ?? ''} ${navigator.userAgent ?? ''}`
+    return /Mac|iPhone|iPad|iPod/iu.test(platform) ? `⌥ ${key}` : `Alt ${key}`
+  } catch {
+    return `Alt ${key}`
+  }
+}
+
 export function localeCodeOf(locale) {
   try {
     const snapshot = locale?.getLocale?.()

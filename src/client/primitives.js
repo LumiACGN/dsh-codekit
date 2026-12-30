@@ -211,6 +211,12 @@ export function createPrimitives(React, rawPrimitives = null) {
         h('path', { key: 'u', d: 'M8.2 10.4h3.2' }),
       ])
     },
+    transform(size = 14) {
+      return svgIcon(size, [
+        h('path', { key: 'a', d: 'M3 5.5h9.5L10 3' }),
+        h('path', { key: 'b', d: 'M13 10.5H3.5L6 13' }),
+      ])
+    },
     blame(size = 14) {
       return svgIcon(size, [
         h('circle', { key: 'a', cx: 4.5, cy: 4, r: 1.7 }),
@@ -295,6 +301,7 @@ export function createPrimitives(React, rawPrimitives = null) {
       return { left, top }
     }
     const [position, setPosition] = React.useState(() => place(220, estimatedHeight))
+    const [openSubId, setOpenSubId] = React.useState(null)
     React.useEffect(() => {
       const menu = menuRef.current
       const rect = menu?.getBoundingClientRect?.()
@@ -351,6 +358,66 @@ export function createPrimitives(React, rawPrimitives = null) {
     },
     items.map(entry => {
       if (entry.type === 'separator') return h('div', { key: entry.id, className: 'dck-menu-sep', role: 'separator' })
+      const hasSub = Array.isArray(entry.submenu) && entry.submenu.length > 0
+      if (hasSub) {
+        const subOpen = openSubId === entry.id
+        return h('div', {
+          key: entry.id,
+          className: 'dck-menu-sub-wrap',
+          onMouseEnter: () => setOpenSubId(entry.id),
+          onMouseLeave: () => setOpenSubId(cur => (cur === entry.id ? null : cur)),
+        },
+        h('button', {
+          type: 'button',
+          role: 'menuitem',
+          'aria-haspopup': 'menu',
+          'aria-expanded': subOpen,
+          className: 'dck-menu-item',
+          disabled: entry.disabled === true,
+          onClick: event => {
+            event.stopPropagation()
+            setOpenSubId(cur => (cur === entry.id ? null : entry.id))
+          },
+          onKeyDown: event => {
+            if (event.key === 'ArrowRight') {
+              event.preventDefault()
+              setOpenSubId(entry.id)
+            } else if (event.key === 'ArrowLeft') {
+              event.preventDefault()
+              setOpenSubId(null)
+            }
+          },
+        },
+        entry.icon !== null && entry.icon !== undefined ? h('span', { className: 'dck-menu-icon' }, entry.icon) : null,
+        h('span', { className: 'dck-menu-label' }, entry.label),
+        h('span', { className: 'dck-menu-shortcut', 'aria-hidden': true }, '›'),
+        ),
+        subOpen
+          ? h('div', {
+            className: 'dck-menu-surface dck-menu-sub',
+            role: 'menu',
+            onPointerDown: event => event.stopPropagation(),
+          },
+          entry.submenu.map(sub => {
+            if (sub.type === 'separator') return h('div', { key: sub.id, className: 'dck-menu-sep', role: 'separator' })
+            return h('button', {
+              key: sub.id,
+              type: 'button',
+              role: 'menuitem',
+              className: 'dck-menu-item',
+              disabled: sub.disabled === true,
+              onClick: event => {
+                event.stopPropagation()
+                if (sub.disabled === true) return
+                onSelect?.(sub.id)
+              },
+            },
+            h('span', { className: 'dck-menu-label' }, sub.label),
+            )
+          }))
+          : null,
+        )
+      }
       return h('button', {
         key: entry.id,
         type: 'button',

@@ -5,6 +5,7 @@
  * - client.quickopen.js：Quick Open 模糊打分器；
  * - client.search.js：全局搜索/替换共享纯函数；
  * - client.terminal.js：极简底部集成终端运行时（xterm.js + FitAddon，按需加载）；
+ * - client.devtools.js：轻量文本转换工具集（JSON/PHP/时间戳/编解码，按需加载）；
  * - client.lang.<name>.js：按扩展名懒加载的语言分片。
  */
 
@@ -117,6 +118,15 @@ if (terminalExternal.length > 0) {
 const terminalText = wrapStandalone('client.terminal.js', terminalCode)
 await fs.writeFile(path.join(packageRoot, 'client.terminal.js'), terminalText, 'utf8')
 summary.push({ file: 'client.terminal.js', bytes: Buffer.byteLength(terminalText) })
+
+const devtoolsCode = await bundle(path.join(packageRoot, 'src', 'client', 'devtools', 'index.js'))
+const devtoolsExternal = externalRequires(devtoolsCode)
+if (devtoolsExternal.length > 0) {
+  throw new Error(`Devtools 分片不应引用外部模块：${devtoolsExternal.join(', ')}`)
+}
+const devtoolsText = wrapStandalone('client.devtools.js', devtoolsCode)
+await fs.writeFile(path.join(packageRoot, 'client.devtools.js'), devtoolsText, 'utf8')
+summary.push({ file: 'client.devtools.js', bytes: Buffer.byteLength(devtoolsText) })
 
 for (const name of LANGUAGE_CHUNKS) {
   const code = await bundle(path.join(editorSourceRoot, 'languages', `${name}.js`), SHARED_MODULES)

@@ -408,7 +408,14 @@ function createFakeViews() {
   assert.equal(selectionEvents.at(-1).empty, false)
   assert.equal(selectionEvents.at(-1).fromLine, 1)
   assert.equal(selectionEvents.at(-1).toLine, 2)
+  assert.equal(selectionEvents.at(-1).text, 'line1\nline2')
+  assert.equal(selectionEvents.at(-1).tooLong, false)
   assert.deepEqual(chatManager.getSelectionLineRange('chat-1'), { hasSelection: true, fromLine: 1, toLine: 2 })
+  // replaceSelectionText 原地替换（支持整篇替换）
+  assert.equal(chatManager.replaceSelectionText('chat-1', 'LINE1\nLINE2'), true)
+  assert.equal(chatManager.getText('chat-1'), 'LINE1\nLINE2\nline3\n')
+  assert.equal(chatManager.replaceSelectionText('chat-1', 'replaced-all', { wholeDocument: true }), true)
+  assert.equal(chatManager.getText('chat-1'), 'replaced-all')
   // 滚动时立即通知清空悬浮胶囊
   chatView.scrollDOM.listeners.get('scroll')?.()
   assert.equal(selectionEvents.at(-1).empty, true)
@@ -417,11 +424,19 @@ function createFakeViews() {
   chatView.hasFocus = false
   chatManager.handleUpdate('chat-1', { state: chatView.state, selectionSet: false, docChanged: false, focusChanged: true })
   assert.equal(selectionEvents.at(-1).empty, true)
+  // 超 10 KiB 选区不传递 text 给嗅探器
+  await chatManager.openTab({ id: 'long-sel', path: 'long.txt', doc: 'a'.repeat(10 * 1024 + 5), large: false })
+  const longSelView = chatManager.mount('long-sel', 'host-long-sel')
+  longSelView.dispatch({ selection: { anchor: 0, head: 10 * 1024 + 5 } })
+  chatManager.handleUpdate('long-sel', { state: longSelView.state, selectionSet: true, docChanged: false, focusChanged: false })
+  assert.equal(selectionEvents.at(-1).text, null)
+  assert.equal(selectionEvents.at(-1).tooLong, true)
   // Mod-l 回调验证
   chatManager.onAddToChatShortcut('chat-1')
   assert.equal(shortcutTabId, 'chat-1')
   chatManager.dispose()
   assert.equal(chatView.scrollDOM.listeners.size, 0, 'dispose 必须移除 scroll 监听')
+  assert.equal(longSelView.scrollDOM.listeners.size, 0, 'dispose 必须移除 scroll 监听')
 
   // 只读历史版本标签 + 单行内联 Blame decoration + 光标变化回调
   const cursorEvents = []

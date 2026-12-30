@@ -683,13 +683,41 @@ class EditorWorkspace {
     } catch {
       rect = null
     }
+    const sel = state.selection.main
+    const selLen = sel.to - sel.from
+    const selText = selLen > 0 && selLen <= 10 * 1024 ? state.sliceDoc(sel.from, sel.to) : null
     this.onSelectionChange({
       id: tab.id,
       empty: false,
       fromLine: range.fromLine,
       toLine: range.toLine,
+      text: selText,
+      tooLong: selLen > 10 * 1024,
       rect,
     })
+  }
+
+  replaceSelectionText(id, replacement, { wholeDocument = false } = {}) {
+    const tab = this.tabs.get(id)
+    if (tab === undefined || tab.readOnly === true || typeof replacement !== 'string') return false
+    const state = this.currentState(tab)
+    const sel = state.selection.main
+    const useWhole = wholeDocument === true || sel.empty
+    const from = useWhole ? 0 : sel.from
+    const to = useWhole ? state.doc.length : sel.to
+    const spec = {
+      changes: { from, to, insert: replacement },
+      selection: { anchor: from, head: from + replacement.length },
+      userEvent: 'input',
+    }
+    if (tab.view !== null && tab.view !== undefined && typeof tab.view.dispatch === 'function') {
+      tab.view.dispatch(spec)
+      if (typeof tab.view.focus === 'function') tab.view.focus()
+    } else {
+      const tr = state.update(spec)
+      this.applyTabUpdate(tab, { state: tr.state, docChanged: tr.docChanged, selectionSet: tr.selectionSet })
+    }
+    return true
   }
 
   getSelectionLineRange(id) {

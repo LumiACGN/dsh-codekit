@@ -2,7 +2,7 @@
  * 编辑区组件：欢迎页、标签栏、面包屑与保存按钮、CodeMirror 宿主、只读/错误降级提示。
  */
 
-import { NON_RETRYABLE_SAVE_ERRORS, errorText, formatBytes, formatTimestamp, shortcutLabel } from '../utils.js'
+import { NON_RETRYABLE_SAVE_ERRORS, altShortcutLabel, errorText, formatBytes, formatTimestamp, shortcutLabel } from '../utils.js'
 
 export function createEditorComponents(React, { Icons, FileIcon }) {
   const h = React.createElement
@@ -24,7 +24,7 @@ export function createEditorComponents(React, { Icons, FileIcon }) {
       h('h3', { className: 'dck-welcome-title' }, t('noTabsTitle')),
       h('p', { className: 'dck-welcome-hint' }, t('noTabsHint')),
       h('span', { className: 'dck-welcome-shortcut' },
-        h('kbd', { className: 'dck-kbd' }, shortcutLabel()),
+        h('kbd', { className: 'dck-kbd' }, altShortcutLabel('P')),
         h('span', null, t('welcomeShortcut')),
       ),
     )
@@ -362,13 +362,17 @@ export function createEditorComponents(React, { Icons, FileIcon }) {
     const viewportW = typeof window !== 'undefined' && Number.isFinite(window.innerWidth) ? window.innerWidth : 1200
     const viewportH = typeof window !== 'undefined' && Number.isFinite(window.innerHeight) ? window.innerHeight : 800
     const rect = capsule.rect ?? { left: 80, top: 80, bottom: 100 }
-    const left = Math.min(Math.max(8, rect.left + 6), Math.max(8, viewportW - 180))
+    const left = Math.min(Math.max(8, rect.left + 6), Math.max(8, viewportW - 260))
     const top = rect.bottom + 40 > viewportH ? Math.max(8, rect.top - 34) : rect.bottom + 6
-    return h('button', {
-      type: 'button',
+    const sniff = capsule.sniff ?? null
+    return h('div', {
       className: 'dck-selection-capsule',
       style: { left: `${left}px`, top: `${top}px` },
       onMouseDown: event => { event.preventDefault(); event.stopPropagation() },
+    },
+    h('button', {
+      type: 'button',
+      className: 'dck-capsule-btn',
       onClick: event => {
         event.stopPropagation()
         void controller.addToChat({
@@ -378,7 +382,36 @@ export function createEditorComponents(React, { Icons, FileIcon }) {
           toLine: capsule.toLine,
         })
       },
-    }, Icons.addToChat(13), h('span', null, t('selectionAddToChat')))
+    }, Icons.addToChat(13), h('span', null, t('selectionAddToChat'))),
+    sniff !== null
+      ? h('span', { className: 'dck-capsule-sep', 'aria-hidden': true })
+      : null,
+    sniff !== null && (sniff.kind === 'timestamp' || sniff.kind === 'datetime')
+      ? h('button', {
+        type: 'button',
+        className: 'dck-capsule-btn dck-capsule-preview',
+        title: t('dtClickCopy'),
+        onClick: event => {
+          event.stopPropagation()
+          void controller.copyText(sniff.copyValue, t('capsuleCopied'))
+        },
+      }, sniff.preview)
+      : null,
+    sniff !== null && sniff.kind === 'parseable'
+      ? h('button', {
+        type: 'button',
+        className: 'dck-capsule-btn dck-capsule-parse',
+        onClick: event => {
+          event.stopPropagation()
+          void controller.openDevtools({
+            tab: sniff.tab,
+            subMode: sniff.subMode ?? 'url',
+            initialInput: capsule.text ?? '',
+          })
+        },
+      }, Icons.transform(12), h('span', null, t('capsuleParse')))
+      : null,
+    )
   }
 
   return { Welcome, TabBar, Breadcrumbs, FileContent, BlameHoverCard, SelectionCapsule }

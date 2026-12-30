@@ -32,6 +32,14 @@ function yieldQuickOpenSearch() {
   return new Promise(resolve => setTimeout(resolve, 0))
 }
 
+const DEVTOOLS_COMMANDS = [
+  { id: 'cmd-devtools', keys: ['转换', 'tools', 'transform', '工具', 'dev'], tab: null, labelKey: 'quickCmdTools' },
+  { id: 'cmd-json', keys: ['json', 'format', '格式化'], tab: 'json', labelKey: 'dtTabJson' },
+  { id: 'cmd-php', keys: ['php', 'serialize', 'unserialize', '序列化', '反序列化'], tab: 'php', labelKey: 'dtTabPhp' },
+  { id: 'cmd-ts', keys: ['time', 'timestamp', 'unix', '时间戳'], tab: 'timestamp', labelKey: 'dtTabTimestamp' },
+  { id: 'cmd-codec', keys: ['codec', 'url', 'base64', 'unicode', '编解码'], tab: 'codec', labelKey: 'dtTabCodec' },
+]
+
 export function createQuickOpenPalette(React, { Icons, FileIcon }) {
   const h = React.createElement
 
@@ -183,8 +191,25 @@ export function createQuickOpenPalette(React, { Icons, FileIcon }) {
 
     const activeTab = state.tabs.find(tab => tab.id === state.activeTabId) ?? null
     const index = state.pathIndex
+    const isCommandMode = query.trimStart().startsWith('>')
+    const commandQuery = isCommandMode ? query.trimStart().slice(1).trim().toLowerCase() : ''
+    const matchedCommands = isCommandMode
+      ? DEVTOOLS_COMMANDS.filter(cmd => commandQuery.length === 0
+        || cmd.keys.some(k => k.includes(commandQuery))
+        || t(cmd.labelKey).toLowerCase().includes(commandQuery))
+      : []
+
+    const commitCommand = cmd => {
+      if (!cmd) return
+      onClose()
+      void controller.openDevtools({ tab: cmd.tab, useSelection: true })
+    }
 
     const commit = indexToOpen => {
+      if (isCommandMode) {
+        commitCommand(matchedCommands[indexToOpen] ?? matchedCommands[0])
+        return
+      }
       if (runtime === null) return
       if (searching && query === debouncedQuery) return
       let parsed = parsedQuery
@@ -214,6 +239,28 @@ export function createQuickOpenPalette(React, { Icons, FileIcon }) {
 
     const onInputKeyDown = event => {
       if (event.isComposing === true || event.keyCode === 229) return
+      if (isCommandMode) {
+        if (event.key === 'ArrowDown') {
+          event.preventDefault()
+          if (matchedCommands.length > 0) setSelectedIndex(previous => (previous + 1) % matchedCommands.length)
+          return
+        }
+        if (event.key === 'ArrowUp') {
+          event.preventDefault()
+          if (matchedCommands.length > 0) setSelectedIndex(previous => (previous - 1 + matchedCommands.length) % matchedCommands.length)
+          return
+        }
+        if (event.key === 'Enter') {
+          event.preventDefault()
+          commit(selectedIndex)
+          return
+        }
+        if (event.key === 'Escape') {
+          event.preventDefault()
+          onClose()
+        }
+        return
+      }
       if (searching) return
       if (event.key === 'ArrowDown') {
         event.preventDefault()
@@ -237,7 +284,30 @@ export function createQuickOpenPalette(React, { Icons, FileIcon }) {
     }
 
     let content = null
-    if (runtimeError !== null) {
+    if (isCommandMode) {
+      content = matchedCommands.length === 0
+        ? h('div', { className: 'dck-quick-empty', role: 'status' }, t('quickNoResults'))
+        : matchedCommands.map((cmd, indexPosition) => h('button', {
+          key: cmd.id,
+          type: 'button',
+          role: 'option',
+          id: `dck-quick-opt-${indexPosition}`,
+          tabIndex: -1,
+          'aria-selected': indexPosition === (selectedIndex % matchedCommands.length),
+          className: `dck-quick-result${indexPosition === (selectedIndex % matchedCommands.length) ? ' dck-quick-selected' : ''}`,
+          'data-index': indexPosition,
+          onMouseDown: event => { if (typeof event?.preventDefault === 'function') event.preventDefault() },
+          onMouseEnter: () => setSelectedIndex(indexPosition),
+          onClick: () => commitCommand(cmd),
+        },
+        h('span', { className: 'dck-quick-result-icon' }, Icons.transform(15)),
+        h('span', { className: 'dck-quick-result-main' },
+          h('span', { className: 'dck-quick-result-name' },
+            h('span', { className: 'dck-quick-result-filename' }, t(cmd.labelKey)),
+          ),
+        ),
+        ))
+    } else if (runtimeError !== null) {
       content = h('div', { className: 'dck-quick-empty dck-quick-error', role: 'alert' }, t('quickRuntimeError', { message: runtimeError }))
     } else if (runtime === null) {
       content = h('div', { className: 'dck-quick-empty', role: 'status' }, t('quickLoadingRuntime'))

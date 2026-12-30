@@ -39,6 +39,7 @@ export function createPanelRuntime({
   locale,
   notify = null,
   insertChatReference = null,
+  insertChatText = null,
   request = apiRequest,
   streamSearch = apiStreamRequest,
 }) {
@@ -51,6 +52,7 @@ export function createPanelRuntime({
     initialLocale: localeCodeOf(locale),
     notify,
     insertChatReference,
+    insertChatText,
   })
   const primitives = createPrimitives(React, rawPrimitives)
   const tree = createTreeComponents(React, primitives)
