@@ -5,9 +5,9 @@
 [![license: MITNC-1.0](https://img.shields.io/badge/license-MITNC--1.0-red.svg)](LICENSE)
 [![DSH](https://img.shields.io/badge/DSH-%5E0.4.0--rc.1-4c8dff.svg)](https://github.com/deepseek-ai/deepseek-harness)
 
-面向 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的极轻量多工作区代码工作台插件：懒加载文件树、按需加载 CodeMirror 6 编辑器、Quick Open 快速定位、流式全局搜索与精确替换，以及右键文件管理闭环。
+面向 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的极轻量多工作区代码工作台插件：懒加载文件树、按需加载 CodeMirror 6 编辑器、内联 Git Blame、单文件 Git 提交历史、极简底部集成终端、Quick Open 快速定位、流式全局搜索与精确替换，以及右键文件管理闭环。
 
-> 零运行时第三方依赖，不引入 Electron、Monaco 或常驻 `fs.watch`。启动时仅加载不足 7 KiB 的入口壳，主面板、编辑器内核、Quick Open、搜索函数与 16 个语言分片均按需懒加载。
+> 零运行时第三方依赖，不引入 Electron、Monaco 或常驻 `fs.watch`。启动时仅加载不足 7 KiB 的入口壳，主面板、编辑器内核、终端运行时、Quick Open、搜索函数与 16 个语言分片均按需懒加载。
 
 ## 核心能力
 
@@ -20,6 +20,9 @@
 - **轻量多语言编辑器**：CodeMirror 6 运行时，单 `EditorView` 生命周期（切换标签即销毁旧视图）；支持撤销/重做、折叠、括号匹配、缩进参考线、查找替换（`Ctrl+F` / `Ctrl+H`）、换行符与 UTF-8 BOM 保留、保存冲突检测、动态浅色/深色主题切换；>1 MiB 自动进入纯文本大文件模式，>2 MiB 拒绝加载。
 - **Quick Open（`Ctrl+P` / `Cmd+P`）**：仅缓存四字段路径元数据（`workspaceId`、`relativePath`、`fileName`、`lowerFileName`），优先 `rg --files` / `fd` 并自动降级 `.gitignore` 异步遍历；支持词边界模糊打分、MRU 加权、`文件名:行号` 与 `:行号` 行跳转、大索引分片异步检索与 `sinceRevision` 增量快照。
 - **流式全局搜索与精确替换**：优先 `rg --json` 流式输出（缺失或含 JS 专属正则构造时自动降级 Node 逐行流式读取），子目录范围直接下推至 `rg` 与遍历器，单趟 `O(N)` 字节到 UTF-16 偏移转换，最多返回 2,000 条结果并拦截截断替换。支持单条、单文件、全部替换、已打开标签内存同步、忽略条目精确排除替换与原子写回。
+- **内联 Git Blame（当前光标行）**：仅对当前光标所在行按 280 ms 停留防抖执行单行 `git blame -L <line>,<line> --porcelain`，搭配小容量 LRU 缓存（保存时自动失效），未提交/脏行即时提示，>1 MiB 文件与非 Git 仓库静默关闭；悬停 300 ms 弹出详情卡片（支持一键复制完整 Hash、查看本次变更 Diff、查看文件历史），面包栏提供一键开关。
+- **单文件 Git 提交历史（虚拟标签页）**：从文件树右键、标签页右键或 Blame 悬浮卡片打开 `File History (<文件名>)`，不额外增加侧边栏；后端流式分页（每页 25 条），支持关键词/分支/作者筛选、点击按需加载 Diff（本次变更 / 与工作区对比 / 只读打开历史版本）及带二次确认的 `Soft` / `Hard` Reset、`+ Tag`、`+ Branch`；关闭标签即释放状态与在途请求。
+- **极简底部集成终端**：仅保留「终端（Terminal）」，不包含问题/输出/调试控制台/端口等多余标签；彻底懒启动（首次打开或右键「在集成终端中打开」时才加载 `client.terminal.js` 与启动 Shell），基于 `xterm.js` + `FitAddon`（DOM 渲染，无 WebGL，`scrollback` 限制为 1,200 行）；宿主优先复用随附 `node-pty`（Windows ConPTY）并支持管道 `spawn` 降级；收起面板保持进程存活，关闭标签或插件卸载时彻底终止整个进程树。
 
 ## 安装
 
@@ -57,6 +60,7 @@ npm test
 | `Ctrl+S` / `Cmd+S` | 保存当前文件 |
 | `Ctrl+Shift+F` / `Cmd+Shift+F` | 聚焦全局搜索（自动带入编辑器选中文本） |
 | `Ctrl+Shift+H` / `Cmd+Shift+H` | 展开全局搜索替换框 |
+| ``Ctrl+` `` / ``Cmd+` `` | 展开 / 收起极简底部集成终端（收起时保持进程存活） |
 | `Ctrl+F` / `Ctrl+H` | 打开编辑器内查找 / 替换面板 |
 | `F2` / `Delete` | 在聚焦的树节点上触发重命名 / 删除（工作区根禁用） |
 | `Shift+F10` / Menu 键 | 打开聚焦树节点的右键菜单 |
@@ -113,7 +117,7 @@ npm test
 
 ## 轻量化与安全边界
 
-- **分层按需加载**：启动壳 `client.js`（< 7 KiB）→ 主面板 `client.panel.js` → 编辑器运行时 `client.editor.js`（已剔除未使用的 `@codemirror/lint`）→ `client.quickopen.js` / `client.search.js` → 各语言解析分片。
+- **分层按需加载**：启动壳 `client.js`（< 7 KiB）→ 主面板 `client.panel.js` → 编辑器运行时 `client.editor.js`（已剔除未使用的 `@codemirror/lint`）→ 终端运行时 `client.terminal.js`（DOM 渲染、无 WebGL）→ `client.quickopen.js` / `client.search.js` → 各语言解析分片。
 - **CSRF 与请求校验**：本地接口 `/dsh-codekit/api/*` 强制校验 `POST`、`Content-Type: application/json`、`Sec-Fetch-Site` 与自定义校验头 `X-DSH-Codekit: 1`，超大请求体立即断开连接并返回 `413`。
 - **路径与符号链接隔离**：文件树、读写、创建、重命名、删除、范围搜索与替换统一经 `src/host/fs-utils.js` 校验工作区真实根目录边界并拒绝符号链接链路逃逸。
 - **外部编辑器白名单**：HTTP 接口不再接受任意可执行文件路径或路径探测请求，仅允许预设枚举（`auto` / `vscode` / `cursor` / `vscode-insiders` / `configured` / `system`）；自定义路径只能写入宿主侧 `cordis.patch.yml`。
@@ -135,6 +139,8 @@ src/host/
   path-index.js             四字段轻量路径索引、缓存与 sinceRevision 增量快照
   search-core.js            前后端共用纯函数（匹配、片段裁剪、精确替换、ReDoS 折叠）
   search.js                 rg --json 流式搜索与 Node 降级、原子替换引擎
+  git.js                    单行内联 Blame、流式分页文件历史、Diff、只读版本与受控写操作
+  terminal.js               懒启动终端 PTY / 管道服务、白名单 Shell 与进程树清理
 src/client/
   panel.js                  client.panel.js 构建入口
   controller.js             状态机与全部业务逻辑控制器
@@ -143,8 +149,9 @@ src/client/
   styles.js                 对齐 dsh-source-control 的统一样式表
   i18n.js                   中英双语词典
   utils.js                  校验、偏好存储与通用工具
-  components/               TreeView / EditorArea / SearchPane / QuickOpenPalette / Dialogs / CodekitPanel
+  components/               TreeView / EditorArea / FileHistoryView / TerminalDrawer / SearchPane / QuickOpenPalette / Dialogs / CodekitPanel
   editor/                   CodeMirror 6 运行时与 16 个语言分片入口
+  terminal/                 xterm.js + FitAddon 懒加载运行时入口
   quickopen/                模糊打分运行时
   search/                   浏览器端搜索运行时入口
 docs/                       商店详情文档与预览图

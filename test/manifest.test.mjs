@@ -58,11 +58,12 @@ const shellStat = await fs.stat(path.join(packageRoot, 'client.js'))
 assert.ok(shellStat.size < 8 * 1024, `启动壳 client.js 应保持极轻（实际 ${shellStat.size} bytes）`)
 
 const rootEntries = await fs.readdir(packageRoot)
-const builtChunks = rootEntries.filter(file => /^client\.(panel|editor|quickopen|search|lang\.[a-z]+)\.js$/u.test(file))
+const builtChunks = rootEntries.filter(file => /^client\.(panel|editor|quickopen|search|terminal|lang\.[a-z]+)\.js$/u.test(file))
 assert.ok(builtChunks.includes('client.panel.js'), '应存在按需加载的主面板分片')
 assert.ok(builtChunks.includes('client.editor.js'))
 assert.ok(builtChunks.includes('client.quickopen.js'))
 assert.ok(builtChunks.includes('client.search.js'))
+assert.ok(builtChunks.includes('client.terminal.js'), '应存在按需加载的终端分片')
 for (const language of ['php', 'xml', 'python', 'javascript', 'vue', 'html', 'css', 'sass', 'less', 'json', 'jsonc', 'sql', 'yaml', 'markdown', 'properties', 'shell']) {
   assert.ok(builtChunks.includes(`client.lang.${language}.js`), `应存在语言分片 ${language}`)
 }
@@ -77,6 +78,8 @@ const editorStat = await fs.stat(path.join(packageRoot, 'client.editor.js'))
 assert.ok(editorStat.size < 480 * 1024, `移除 lint 与冗余共享导出后 editor 分片应更精简（实际 ${editorStat.size} bytes）`)
 assert.ok((await fs.stat(path.join(packageRoot, 'client.quickopen.js'))).size < 64 * 1024)
 assert.ok((await fs.stat(path.join(packageRoot, 'client.search.js'))).size < 64 * 1024)
+const terminalStat = await fs.stat(path.join(packageRoot, 'client.terminal.js'))
+assert.ok(terminalStat.size < 400 * 1024, `终端分片应保持轻量且不含 WebGL（实际 ${terminalStat.size} bytes）`)
 assert.ok((await fs.stat(path.join(packageRoot, 'client.panel.js'))).size < 256 * 1024)
 const languageSizes = await Promise.all(builtChunks.filter(name => name.includes('.lang.')).map(async name => (await fs.stat(path.join(packageRoot, name))).size))
 assert.ok(languageSizes.every(size => size < 512 * 1024))
@@ -146,7 +149,7 @@ const fakeCtx = {
   },
 }
 apply(fakeCtx, { ignoredDirectories: ['dist'] })
-assert.equal(effects, 3)
+assert.equal(effects, 5)
 assert.equal(registered.length, 1)
 assert.equal(registered[0].kind, 'prefix')
 assert.equal(registered[0].path, '/dsh-codekit/api')

@@ -128,6 +128,33 @@ let fakeTrashSupported = true
 let fakeDetectedEditors = []
 let fakeExternalEditorError = null
 let failNextListDirectory = false
+let fakeBlameMode = 'committed'
+let fakeHistoryNotRepo = false
+const fakeTerminalSessions = new Map()
+let fakeTerminalSeq = 0
+const fakeTerminalWrites = []
+const fakeTerminalCloses = []
+const fakeTerminalInstances = []
+const fakeTerminalRuntime = {
+  XTERM_CSS: '.xterm{}',
+  createTerminalInstance(_host, opts) {
+    const inst = {
+      writes: [],
+      cleared: 0,
+      disposed: false,
+      dark: opts?.dark === true,
+      opts,
+      write(data) { inst.writes.push(data) },
+      clear() { inst.cleared += 1 },
+      fit() {},
+      focus() {},
+      setDark(next) { inst.dark = Boolean(next) },
+      dispose() { inst.disposed = true },
+    }
+    fakeTerminalInstances.push(inst)
+    return inst
+  },
+}
 const fakeIndexEntry = (relativePath, workspaceId = 'ws-a') => {
   const fileName = relativePath.split('/').pop()
   return { workspaceId, relativePath, fileName, lowerFileName: fileName.toLowerCase() }
@@ -156,16 +183,16 @@ function makeFakeEditorRuntime() {
       let locale = typeof options.getLocale === 'function' ? options.getLocale() : 'en'
       const workspace = {
         openCalls,
-        async openTab({ id, path: filePath, doc, large }) {
-          openCalls.push({ id, path: filePath, doc, large })
+        async openTab({ id, path: filePath, doc, large, readOnly = false }) {
+          openCalls.push({ id, path: filePath, doc, large, readOnly: Boolean(readOnly) })
           if (tabs.has(id)) return tabs.get(id).info
           let languageError = null
           if (languageErrorPath !== null && languageErrorPath === filePath) {
             languageError = '语言分片加载失败（测试）'
             languageErrorPath = null
           }
-          const info = { languageLabel: languageError === null ? 'Plain text' : 'Plain text', languageError, large: Boolean(large) }
-          tabs.set(id, { doc, savedDoc: doc, dirty: false, info, mounted: false, path: filePath })
+          const info = { languageLabel: languageError === null ? 'Plain text' : 'Plain text', languageError, large: Boolean(large), readOnly: Boolean(readOnly) }
+          tabs.set(id, { doc, savedDoc: doc, dirty: false, readOnly: Boolean(readOnly), info, mounted: false, path: filePath })
           return info
         },
         mount(id) {
@@ -233,7 +260,26 @@ function makeFakeEditorRuntime() {
         focusCalls: [],
         highlightCalls: [],
         renameCalls: [],
+        blameCalls: [],
+        blameCleared: 0,
         selectedText: '',
+        emitCursorLine(payload) {
+          options.onCursorLineChange?.(payload)
+        },
+        triggerBlameHover(payload) {
+          options.onBlameHover?.(payload)
+        },
+        triggerBlameLeave() {
+          options.onBlameHoverLeave?.()
+        },
+        setBlameDecoration(id, payload) {
+          if (!tabs.has(id)) return false
+          workspace.blameCalls.push({ id, payload })
+          return true
+        },
+        clearAllBlameDecorations() {
+          workspace.blameCleared += 1
+        },
         revealLine(id, line) {
           if (!tabs.has(id)) return false
           workspace.revealCalls.push({ id, line })
@@ -837,6 +883,173 @@ async function fakeFetch(url, init = {}) {
       : (fakeDetectedEditors.find(item => item.id === pref)?.label ?? fakeDetectedEditors[0]?.label ?? '自动编辑器')
     return response({ editor: label, path: payload.relativePath })
   }
+  if (action === 'gitBlameLine') {
+    if (fakeBlameMode === 'not-git-repo') return response({ supported: false, reason: 'not-git-repo', line: payload.line })
+    if (fakeBlameMode === 'uncommitted') return response({ supported: true, committed: false, line: payload.line, repoRelativePath: payload.path })
+    return response({
+      supported: true,
+      committed: true,
+      line: payload.line,
+      hash: '1111111222222233333334444444555555566666',
+      short: '1111111',
+      author: 'Alice',
+      authorMail: 'alice@example.com',
+      authorTime: Math.floor(Date.now() / 1000) - 3600,
+      summary: 'fix: update path',
+      filePath: payload.path,
+      repoRelativePath: payload.path,
+    })
+  }
+  if (action === 'gitCommitDetail') {
+    return response({
+      hash: payload.commit,
+      short: String(payload.commit).slice(0, 7),
+      author: 'Alice',
+      email: 'alice@example.com',
+      timestamp: 1_760_000_000,
+      subject: 'fix: update path',
+      body: 'full commit body detail',
+    })
+  }
+  if (action === 'gitFileHistoryMeta') {
+    if (fakeHistoryNotRepo) return response({ isRepo: false, repoRoot: null, repoRelativePath: '', currentBranch: '', branches: [], authors: [] })
+    return response({
+      isRepo: true,
+      repoRoot: 'D:/work/alpha',
+      repoRelativePath: payload.path,
+      currentBranch: 'main',
+      branches: ['main', 'dev'],
+      authors: ['Alice', 'Bob'],
+    })
+  }
+  if (action === 'gitFileHistory') {
+    if (fakeHistoryNotRepo) {
+      return response({ isRepo: false, commits: [], page: 1, pageSize: 25, hasPrev: false, hasNext: false, repoRelativePath: '', currentBranch: '' })
+    }
+    const page = Number(payload.page) || 1
+    const commits = page === 1
+      ? [
+        {
+          hash: 'aaaaaaa1111111bbbbbbb2222222ccccccc33333',
+          short: 'aaaaaaa',
+          subject: 'feat: first change',
+          body: '',
+          author: 'Alice',
+          email: 'alice@example.com',
+          timestamp: 1_760_000_000,
+          parents: [],
+          filePath: payload.path,
+        },
+        {
+          hash: 'ddddddd4444444eeeeeee5555555fffffff66666',
+          short: 'ddddddd',
+          subject: 'fix: second change',
+          body: '',
+          author: 'Bob',
+          email: 'bob@example.com',
+          timestamp: 1_760_001_000,
+          parents: ['aaaaaaa1111111bbbbbbb2222222ccccccc33333'],
+          filePath: payload.path,
+        },
+      ].filter(item => {
+        if (payload.author && payload.author !== '__all__' && item.author !== payload.author) return false
+        if (payload.query && !item.subject.toLowerCase().includes(String(payload.query).toLowerCase())) return false
+        return true
+      })
+      : [
+        {
+          hash: '9999999888888877777776666666555555544444',
+          short: '9999999',
+          subject: 'chore: older commit',
+          body: '',
+          author: 'Alice',
+          email: 'alice@example.com',
+          timestamp: 1_759_000_000,
+          parents: [],
+          filePath: payload.path,
+        },
+      ]
+    return response({
+      isRepo: true,
+      commits,
+      page,
+      pageSize: Number(payload.pageSize) || 25,
+      hasPrev: page > 1,
+      hasNext: page === 1 && !payload.query && (!payload.author || payload.author === '__all__'),
+      repoRelativePath: payload.path,
+      currentBranch: payload.branch || 'main',
+    })
+  }
+  if (action === 'gitFileCommitDiff') {
+    return response({
+      text: `diff --git a/${payload.filePath} b/${payload.filePath}\n@@ -1 +1 @@\n-old\n+new\n`,
+      added: 1,
+      removed: 1,
+      truncated: false,
+      binary: false,
+      empty: false,
+      commit: payload.commit,
+      filePath: payload.filePath,
+      mode: payload.mode ?? 'commit',
+    })
+  }
+  if (action === 'gitFileCommitContent') {
+    return response({
+      kind: 'text',
+      text: '// historical revision\n',
+      size: 23,
+      commit: payload.commit,
+      short: String(payload.commit).slice(0, 7),
+      filePath: payload.filePath,
+    })
+  }
+  if (action === 'gitReset') return response({ ok: true, mode: payload.mode, commit: payload.commit })
+  if (action === 'gitCreateTag') return response({ ok: true, name: payload.name, commit: payload.commit })
+  if (action === 'gitCreateBranch') return response({ ok: true, name: payload.name, commit: payload.commit, checkedOut: payload.checkout === true })
+  if (action === 'terminalShells') {
+    return response({
+      platform: 'win32',
+      defaultShell: 'powershell',
+      shells: [
+        { id: 'powershell', label: 'PowerShell' },
+        { id: 'cmd', label: 'Command Prompt (cmd)' },
+      ],
+    })
+  }
+  if (action === 'terminalCreate') {
+    fakeTerminalSeq += 1
+    const sessionId = `term-${fakeTerminalSeq}`
+    const workspace = workspaces.find(item => item.id === payload.workspaceId)
+    const session = {
+      sessionId,
+      workspaceId: payload.workspaceId,
+      workspaceTitle: workspace?.title ?? payload.workspaceId,
+      cwdRelativePath: payload.relativePath ?? '',
+      shellId: payload.shell ?? 'powershell',
+      shellLabel: payload.shell === 'cmd' ? 'Command Prompt (cmd)' : 'PowerShell',
+      pty: true,
+      cols: payload.cols ?? 100,
+      rows: payload.rows ?? 24,
+    }
+    fakeTerminalSessions.set(sessionId, session)
+    return response(session)
+  }
+  if (action === 'terminalStream') {
+    return streamResponse([
+      { type: 'ready', sessionId: payload.sessionId, pty: true, shellId: 'powershell', shellLabel: 'PowerShell' },
+      { type: 'data', data: 'PS> ready\r\n' },
+    ], init.signal)
+  }
+  if (action === 'terminalInput') {
+    fakeTerminalWrites.push({ sessionId: payload.sessionId, data: payload.data })
+    return response({ ok: true })
+  }
+  if (action === 'terminalResize') return response({ ok: true, cols: payload.cols, rows: payload.rows })
+  if (action === 'terminalClose') {
+    fakeTerminalCloses.push(payload.sessionId)
+    fakeTerminalSessions.delete(payload.sessionId)
+    return response({ ok: true, closed: true })
+  }
   return failure(`未知动作 ${action}`, 'unknown-action')
 }
 
@@ -942,6 +1155,7 @@ fakeRequire.async = async specifier => {
   if (specifier !== './client.search.js') editorChunkRequests.push(specifier)
   if (specifier === './client.editor.js') return fakeEditorRuntime
   if (specifier === './client.search.js') return builtSearchRuntime
+  if (specifier === './client.terminal.js') return fakeTerminalRuntime
   throw new Error(`unexpected editor chunk ${specifier}`)
 }
 const plugin = captured.factory(fakeRequire)
@@ -2479,7 +2693,7 @@ controller.clearSearchResults()
   const fileMenuItems = treeNow.byClass('dck-menu-item')
   assert.deepEqual(
     treeNow.byClass('dck-menu-label').map(textOf),
-    ['打开', '复制路径', '复制相对路径', '重命名', '删除', '在文件资源管理器中显示', '使用外部编辑器打开'],
+    ['打开', '查看文件历史', '复制路径', '复制相对路径', '重命名', '删除', '在文件资源管理器中显示', '使用外部编辑器打开'],
   )
   assert.deepEqual(treeNow.byClass('dck-menu-shortcut').map(textOf), ['F2', 'Delete'])
   assert.ok(hasPaneClass(fileMenuItems.find(item => textOf(item).startsWith('删除')), 'dck-menu-danger'), '删除应为危险操作样式')
@@ -2505,7 +2719,7 @@ controller.clearSearchResults()
   controller.openTreeContextMenu(nodeC(''), { x: 500, y: 300 })
   treeNow = await getTree()
   let items = treeNow.byClass('dck-menu-label').map(textOf)
-  assert.deepEqual(items, ['新建文件', '新建文件夹', '在此工作区中查找', '复制路径', '在文件资源管理器中显示', '刷新此工作区', '折叠全部子目录'])
+  assert.deepEqual(items, ['新建文件', '新建文件夹', '在此工作区中查找', '在集成终端中打开', '复制路径', '在文件资源管理器中显示', '刷新此工作区', '折叠全部子目录'])
   assert.equal(items.includes('重命名') || items.includes('删除'), false, '工作区根禁止重命名与删除')
   assert.equal(treeNow.byClass('dck-menu-shortcut').length, 0)
   controller.closeTreeContextMenu()
@@ -2513,7 +2727,7 @@ controller.clearSearchResults()
   controller.openTreeContextMenu(nodeC('work'), { x: 500, y: 300 })
   treeNow = await getTree()
   items = treeNow.byClass('dck-menu-label').map(textOf)
-  assert.deepEqual(items, ['新建文件', '新建文件夹', '在此文件夹中查找', '复制路径', '复制相对路径', '重命名', '删除', '在文件资源管理器中显示'])
+  assert.deepEqual(items, ['新建文件', '新建文件夹', '在此文件夹中查找', '在集成终端中打开', '复制路径', '复制相对路径', '重命名', '删除', '在文件资源管理器中显示'])
   assert.deepEqual(treeNow.byClass('dck-menu-shortcut').map(textOf), ['F2', 'Delete'])
   controller.closeTreeContextMenu()
 
@@ -3019,6 +3233,7 @@ fakeRequire2.async = async specifier => {
   if (specifier === './client.editor.js') return fakeEditorRuntime2
   if (specifier === './client.quickopen.js') return fakeQuickOpenRuntime
   if (specifier === './client.search.js') return builtSearchRuntime
+  if (specifier === './client.terminal.js') return fakeTerminalRuntime
   throw new Error(`unexpected chunk ${specifier}`)
 }
 const plugin2 = shellChunk2.factory(fakeRequire2)
@@ -3992,6 +4207,182 @@ assert.equal((docKeyListeners.get('keydown:true') ?? []).length, replaceDialogKe
   assert.equal(stateOf2().search.scopePathPrefix, '', '删除搜索范围目录后应清空 scopePathPrefix')
 }
 
+// 7. 内联 Git Blame：防抖查询、脏行即时显示、悬浮详情、关闭开关与大文件静默跳过
+{
+  const blameTabId = fileKey('ws-a', 'src/index.js')
+  await controller2.openFile({ workspaceId: 'ws-a', path: 'src/index.js', name: 'index.js', kind: 'file' })
+  await settle()
+  assert.equal(stateOf2().inlineBlameEnabled, true)
+
+  const callsBeforeDirty = calls.filter(entry => entry.action === 'gitBlameLine').length
+  manager2.emitCursorLine({ id: blameTabId, line: 1, lineDirty: true, readOnly: false })
+  assert.equal(calls.filter(entry => entry.action === 'gitBlameLine').length, callsBeforeDirty, '脏行不得调用 Git Blame')
+  assert.equal(manager2.blameCalls.at(-1)?.payload?.text, '未提交更改')
+
+  // 快速切行防抖：只有最后停留行发出 1 次请求
+  manager2.emitCursorLine({ id: blameTabId, line: 1, lineDirty: false, readOnly: false })
+  manager2.emitCursorLine({ id: blameTabId, line: 2, lineDirty: false, readOnly: false })
+  await new Promise(resolve => setTimeout(resolve, 360))
+  const blameRequests = calls.filter(entry => entry.action === 'gitBlameLine')
+  assert.equal(blameRequests.length - callsBeforeDirty, 1, '防抖应只查询最后停留行')
+  assert.equal(blameRequests.at(-1)?.payload?.line, 2)
+  assert.ok(String(manager2.blameCalls.at(-1)?.payload?.text ?? '').includes('Alice'))
+  assert.ok(String(manager2.blameCalls.at(-1)?.payload?.text ?? '').includes('fix: update path'))
+
+  // 悬浮 300ms 延迟卡片
+  manager2.triggerBlameHover({
+    tabId: blameTabId,
+    line: 2,
+    data: manager2.blameCalls.at(-1).payload.data,
+    rect: { left: 100, top: 80, right: 200, bottom: 96 },
+  })
+  await new Promise(resolve => setTimeout(resolve, 360))
+  assert.equal(stateOf2().blameHover?.hash, '1111111222222233333334444444555555566666')
+  assert.equal(stateOf2().blameHover?.detail?.body, 'full commit body detail')
+  controller2.dismissBlameHover()
+  assert.equal(stateOf2().blameHover, null)
+
+  // 一键关闭开关
+  const clearedBefore = manager2.blameCleared
+  controller2.toggleInlineBlame()
+  assert.equal(stateOf2().inlineBlameEnabled, false)
+  assert.equal(storage2.get('dsh-codekit.inline-blame'), '0')
+  assert.equal(manager2.blameCleared, clearedBefore + 1)
+  controller2.toggleInlineBlame()
+  assert.equal(stateOf2().inlineBlameEnabled, true)
+
+  // 超过 1 MiB 大文件静默跳过
+  const bigId = fileKey('ws-a', 'src/over1mb.txt')
+  await controller2.openFile({ workspaceId: 'ws-a', path: 'src/over1mb.txt', name: 'over1mb.txt', kind: 'file' })
+  await settle()
+  const callsBeforeBig = calls.filter(entry => entry.action === 'gitBlameLine').length
+  manager2.emitCursorLine({ id: bigId, line: 1, lineDirty: false, readOnly: false })
+  await new Promise(resolve => setTimeout(resolve, 360))
+  assert.equal(calls.filter(entry => entry.action === 'gitBlameLine').length, callsBeforeBig, '大文件应静默跳过 Blame')
+}
+
+// 8. 单文件 Git 提交历史虚拟标签页：筛选、分页、Diff、只读历史版本、Reset/Tag/Branch、关闭释放内存
+{
+  const opened = await controller2.openFileHistory({ workspaceId: 'ws-a', path: 'src/index.js', name: 'index.js' })
+  assert.equal(opened, true)
+  const histTabId = `history:${fileKey('ws-a', 'src/index.js')}`
+  const histTab = stateOf2().tabs.find(tab => tab.id === histTabId)
+  assert.ok(histTab && histTab.kind === 'history')
+  assert.equal(histTab.name, 'File History (index.js)')
+  assert.equal(stateOf2().historyTabs[histTabId].commits.length, 2)
+  assert.equal(stateOf2().historyTabs[histTabId].hasNext, true)
+
+  await controller2.runHistorySearch(histTabId, { page: 2 })
+  assert.equal(stateOf2().historyTabs[histTabId].page, 2)
+  assert.equal(stateOf2().historyTabs[histTabId].commits[0].short, '9999999')
+  await controller2.clearHistoryFilters(histTabId)
+  assert.equal(stateOf2().historyTabs[histTabId].page, 1)
+
+  // 点击提交按需加载 Diff，并只读打开历史版本
+  const firstCommit = stateOf2().historyTabs[histTabId].commits[0]
+  await controller2.selectHistoryCommit(histTabId, firstCommit, 'commit')
+  assert.equal(stateOf2().historyTabs[histTabId].diff?.added, 1)
+  await controller2.openRevisionTab({
+    workspaceId: 'ws-a',
+    path: 'src/index.js',
+    name: 'index.js',
+    commit: firstCommit.hash,
+    filePath: firstCommit.filePath,
+  })
+  const revTab = stateOf2().tabs.find(tab => tab.kind === 'revision')
+  assert.ok(revTab && revTab.readOnly === true)
+  assert.equal(manager2.openCalls.at(-1)?.readOnly, true)
+
+  // Soft / Hard Reset 与 + Tag / + Branch 弹框
+  controller2.requestGitAction({ tabId: histTabId, workspaceId: 'ws-a', path: 'src/index.js', commit: firstCommit.hash, short: firstCommit.short, subject: firstCommit.subject, action: 'hard' })
+  assert.equal(await controller2.confirmGitAction(), true)
+  assert.ok(calls.some(entry => entry.action === 'gitReset' && entry.payload.mode === 'hard'))
+
+  controller2.requestGitAction({ tabId: histTabId, workspaceId: 'ws-a', path: 'src/index.js', commit: firstCommit.hash, short: firstCommit.short, subject: firstCommit.subject, action: 'tag' })
+  assert.equal(await controller2.confirmGitAction(), false, '空标签名必须拒绝')
+  controller2.setGitActionField('name', 'v1.0.0')
+  assert.equal(await controller2.confirmGitAction(), true)
+  assert.ok(calls.some(entry => entry.action === 'gitCreateTag' && entry.payload.name === 'v1.0.0'))
+
+  controller2.requestGitAction({ tabId: histTabId, workspaceId: 'ws-a', path: 'src/index.js', commit: firstCommit.hash, short: firstCommit.short, subject: firstCommit.subject, action: 'branch' })
+  controller2.setGitActionField('name', 'feature/test')
+  assert.equal(await controller2.confirmGitAction(), true)
+  assert.ok(calls.some(entry => entry.action === 'gitCreateBranch' && entry.payload.name === 'feature/test'))
+
+  // 关闭历史标签立即销毁 historyTabs[tabId]
+  controller2.closeTab(histTabId)
+  assert.equal(stateOf2().historyTabs[histTabId], undefined, '关闭历史标签页必须立即清理内存状态')
+}
+
+// 9. 极简底部集成终端：启动零创建、按需加载、收起保活、关闭杀会话、无多余控制台标签
+{
+  assert.equal(fakeTerminalSessions.size, 0, '启动时绝不得自动创建终端进程')
+  assert.equal(quickOpenChunkRequests.includes('./client.terminal.js'), false, '首次打开前不得加载终端分片')
+  assert.equal(stateOf2().terminal.open, false)
+  assert.equal(stateOf2().terminal.sessions.length, 0)
+
+  await controller2.toggleTerminal()
+  await settle()
+  assert.equal(quickOpenChunkRequests.includes('./client.terminal.js'), true, '首次打开终端时才按需加载分片')
+  assert.equal(stateOf2().terminal.open, true)
+  assert.equal(stateOf2().terminal.sessions.length, 1)
+  const firstTermId = stateOf2().terminal.activeSessionId
+  assert.ok(firstTermId)
+
+  // 收起面板保持 PTY 存活
+  controller2.hideTerminal()
+  assert.equal(stateOf2().terminal.open, false)
+  assert.equal(stateOf2().terminal.sessions.length, 1)
+  assert.equal(fakeTerminalCloses.includes(firstTermId), false, '收起面板不得杀死终端进程')
+
+  // 从指定文件夹打开终端
+  await controller2.openTerminalInWorkspace('ws-a', 'src')
+  await settle()
+  assert.equal(stateOf2().terminal.open, true)
+  assert.equal(stateOf2().terminal.sessions.length, 2)
+  assert.equal(stateOf2().terminal.sessions.at(-1)?.cwdRelativePath, 'src')
+
+  // 输入发送与关闭杀会话
+  const activeTermId = stateOf2().terminal.activeSessionId
+  controller2.sendTerminalInput(activeTermId, 'echo hi\r')
+  await settle()
+  assert.ok(fakeTerminalWrites.some(item => item.sessionId === activeTermId && item.data === 'echo hi\r'))
+  await controller2.closeTerminalSession(activeTermId)
+  assert.equal(fakeTerminalCloses.includes(activeTermId), true, '关闭标签必须向宿主发送 terminalClose')
+  assert.equal(stateOf2().terminal.sessions.length, 1)
+
+  // 确认渲染不包含多余控制台标签（问题/输出/调试控制台/端口）
+  const termMain = renderMain2()
+  flushMainEffects(termMain.effects)
+  let drawerNode = null
+  const locateDrawer = value => {
+    if (drawerNode !== null || value === null || value === undefined || typeof value !== 'object') return
+    if (Array.isArray(value)) { for (const child of value) locateDrawer(child); return }
+    if (typeof value.type === 'function'
+      && (value.type.name === 'TerminalDrawer' || Object.keys(value.props ?? {}).sort().join(',') === 'controller,state,t')) {
+      drawerNode = value
+      return
+    }
+    locateDrawer(value.children)
+    if (value.props?.children !== undefined) locateDrawer(value.props.children)
+  }
+  locateDrawer(termMain.tree)
+  assert.ok(drawerNode, '应在主面板中挂载 TerminalDrawer 组件')
+  hookState = { hooks: [] }
+  hookCursor = 0
+  pendingEffects = []
+  const drawerTree = renderDialogWithHooks(drawerNode)
+  const termNative = []
+  collectNative(drawerTree, termNative)
+  const drawer = termNative.find(item => hasPaneClass(item, 'dck-term-drawer'))
+  assert.ok(drawer, 'TerminalDrawer 应渲染 .dck-term-drawer 容器')
+  const drawerText = textOf(drawer)
+  for (const forbidden of ['问题', 'Problems', '输出', 'Output', '调试控制台', 'Debug Console', '端口', 'Ports']) {
+    assert.equal(drawerText.includes(forbidden), false, `终端面板严禁包含多余标签 ${forbidden}`)
+  }
+}
+
 controller2.dispose()
+assert.equal(fakeTerminalCloses.includes('term-1'), true, 'dispose() 必须关闭残留终端会话')
 
 console.log('client: 全部断言通过')

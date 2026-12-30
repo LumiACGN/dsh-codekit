@@ -156,4 +156,47 @@ const validHeaders = {
   assert.equal(res.json.ok, true)
 }
 
+// 8. 新增 Git 与终端接口同样强制 CSRF、POST 与 application/json
+for (const action of [
+  'gitBlameLine',
+  'gitCommitDetail',
+  'gitFileHistoryMeta',
+  'gitFileHistory',
+  'gitFileCommitDiff',
+  'gitFileCommitContent',
+  'gitReset',
+  'gitCreateTag',
+  'gitCreateBranch',
+  'terminalShells',
+  'terminalCreate',
+  'terminalStream',
+  'terminalInput',
+  'terminalResize',
+  'terminalClose',
+]) {
+  const noCsrf = makeRes()
+  await handler(makeReq({
+    url: `/dsh-codekit/api/${action}`,
+    headers: { 'content-type': 'application/json' },
+    body: '{}',
+  }), noCsrf)
+  assert.equal(noCsrf.status, 403, `${action} 缺少 CSRF 头必须 403`)
+
+  const badMethod = makeRes()
+  await handler(makeReq({
+    method: 'GET',
+    url: `/dsh-codekit/api/${action}`,
+    headers: validHeaders,
+  }), badMethod)
+  assert.equal(badMethod.status, 405, `${action} 非 POST 必须 405`)
+
+  const crossSite = makeRes()
+  await handler(makeReq({
+    url: `/dsh-codekit/api/${action}`,
+    headers: { ...validHeaders, 'sec-fetch-site': 'cross-site' },
+    body: '{}',
+  }), crossSite)
+  assert.equal(crossSite.status, 403, `${action} 跨站请求必须 403`)
+}
+
 console.log('api-security: 全部断言通过')

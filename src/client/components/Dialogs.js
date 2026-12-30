@@ -123,9 +123,10 @@ export function createDialogs(React, { DialogFrame }) {
     }, children)
   }
 
-  function EditorSettingsDialog({ settings, controller, t }) {
+  function EditorSettingsDialog({ settings, terminal, controller, t }) {
     const detectedIds = new Set((settings.detected ?? []).map(item => item.id))
     const config = settings.config ?? { configured: false, valid: true, error: null, label: null }
+    const shells = Array.isArray(terminal?.shells) ? terminal.shells : []
     const options = [
       ['auto', t('editorAuto'), null],
       ...(config.configured === true ? [['configured', config.label ? `${t('editorConfigured')} (${config.label})` : t('editorConfigured'), config.valid === true]] : []),
@@ -172,6 +173,17 @@ export function createDialogs(React, { DialogFrame }) {
         h('div', null, t(settings.desktopService === true ? 'editorSettingsDesktopOfficial' : 'editorSettingsDesktopBuiltin')),
         h('div', null, t('editorSettingsSecurityHint')),
       ),
+      shells.length > 0
+        ? h('label', { className: 'dck-form-field' },
+          h('span', null, t('terminalDefaultShellLabel')),
+          h('select', {
+            className: 'dck-form-input',
+            value: terminal.selectedShell || terminal.defaultShell || shells[0].id,
+            onChange: event => { controller.setTerminalShell(event.target.value) },
+          }, shells.map(shell => h('option', { key: shell.id, value: shell.id }, shell.label))),
+          h('span', { className: 'dck-dialog-hint' }, t('terminalDefaultShellHint')),
+        )
+        : null,
     )
     const footer = h('div', { className: 'dck-modal-actions' },
       h('button', {
@@ -190,10 +202,122 @@ export function createDialogs(React, { DialogFrame }) {
     }, body)
   }
 
+  function GitActionDialog({ action, controller, t }) {
+    if (action === null || action === undefined) return null
+    const isSoft = action.action === 'soft'
+    const isHard = action.action === 'hard'
+    const isTag = action.action === 'tag'
+    const title = isSoft
+      ? t('gitResetSoftTitle')
+      : isHard
+        ? t('gitResetHardTitle')
+        : isTag
+          ? t('gitTagTitle', { short: action.short })
+          : t('gitBranchTitle', { short: action.short })
+    const confirmLabel = isSoft
+      ? t('gitResetSoftAction')
+      : isHard
+        ? t('gitResetHardAction')
+        : isTag
+          ? t('gitTagConfirm')
+          : t('gitBranchConfirm')
+    const body = h('div', { className: 'dck-dialog-content' },
+      isSoft || isHard
+        ? h('p', { className: `dck-modal-text${isHard ? ' dck-danger-text' : ''}`, role: isHard ? 'alert' : undefined },
+          t(isSoft ? 'gitResetSoftDesc' : 'gitResetHardDesc', { short: action.short, subject: action.subject || '' }))
+        : null,
+      isTag
+        ? h(React.Fragment, null,
+          h('label', { className: 'dck-form-field' },
+            h('span', null, t('gitTagNameLabel')),
+            h('input', {
+              type: 'text',
+              className: 'dck-form-input',
+              'data-modal-autofocus': '',
+              value: action.name ?? '',
+              onChange: event => controller.setGitActionField('name', event.target.value),
+              onKeyDown: event => {
+                if (event.key === 'Enter' && !event.isComposing) {
+                  event.preventDefault()
+                  void controller.confirmGitAction()
+                }
+              },
+            }),
+          ),
+          h('label', { className: 'dck-form-field' },
+            h('span', null, t('gitTagMessageLabel')),
+            h('input', {
+              type: 'text',
+              className: 'dck-form-input',
+              value: action.message ?? '',
+              onChange: event => controller.setGitActionField('message', event.target.value),
+            }),
+          ),
+        )
+        : null,
+      !isSoft && !isHard && !isTag
+        ? h(React.Fragment, null,
+          h('label', { className: 'dck-form-field' },
+            h('span', null, t('gitBranchNameLabel')),
+            h('input', {
+              type: 'text',
+              className: 'dck-form-input',
+              'data-modal-autofocus': '',
+              value: action.name ?? '',
+              onChange: event => controller.setGitActionField('name', event.target.value),
+              onKeyDown: event => {
+                if (event.key === 'Enter' && !event.isComposing) {
+                  event.preventDefault()
+                  void controller.confirmGitAction()
+                }
+              },
+            }),
+          ),
+          h('label', { className: 'dck-search-ignore-toggle' },
+            h('input', {
+              type: 'checkbox',
+              checked: action.checkout === true,
+              onChange: event => controller.setGitActionField('checkout', event.target.checked),
+            }),
+            h('span', null, t('gitBranchCheckout')),
+          ),
+        )
+        : null,
+      action.error !== null && action.error !== undefined
+        ? h('div', { className: 'dck-search-error', role: 'alert' }, action.error)
+        : null,
+    )
+    const footer = h('div', { className: 'dck-modal-actions' },
+      h('button', {
+        type: 'button',
+        className: 'dck-btn dck-btn-lg',
+        disabled: action.busy === true,
+        'data-modal-autofocus': isSoft || isHard ? '' : undefined,
+        onClick: () => controller.cancelGitAction(),
+      }, t('cancel')),
+      h('button', {
+        type: 'button',
+        className: `dck-btn dck-btn-lg${isHard ? ' dck-btn-danger' : ' dck-btn-primary'}`,
+        disabled: action.busy === true,
+        onClick: () => { void controller.confirmGitAction() },
+      }, confirmLabel),
+    )
+    return h(DialogFrame, {
+      title,
+      description: undefined,
+      closeLabel: t('cancel'),
+      tone: isSoft || isHard ? 'warning' : undefined,
+      busy: action.busy === true,
+      onClose: () => controller.cancelGitAction(),
+      footer,
+    }, body)
+  }
+
   return {
     UnsavedCloseDialog,
     ReplaceConfirmDialog,
     DeleteConfirmDialog,
     EditorSettingsDialog,
+    GitActionDialog,
   }
 }

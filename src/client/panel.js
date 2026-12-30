@@ -7,8 +7,10 @@ import { apiRequest, apiStreamRequest } from './api.js'
 import { createCodekitPanel } from './components/CodekitPanel.js'
 import { createDialogs } from './components/Dialogs.js'
 import { createEditorComponents } from './components/EditorArea.js'
+import { createFileHistoryView } from './components/FileHistoryView.js'
 import { createQuickOpenPalette } from './components/QuickOpenPalette.js'
 import { createSearchPane } from './components/SearchPane.js'
+import { createTerminalDrawer } from './components/TerminalDrawer.js'
 import { createTreeComponents } from './components/TreeView.js'
 import { createController } from './controller.js'
 import { DICTIONARIES } from './i18n.js'
@@ -51,12 +53,16 @@ export function createPanelRuntime({
   const primitives = createPrimitives(React, rawPrimitives)
   const tree = createTreeComponents(React, primitives)
   const editor = createEditorComponents(React, primitives)
+  const history = createFileHistoryView(React, primitives)
+  const terminal = createTerminalDrawer(React, primitives)
   const search = createSearchPane(React, primitives)
   const quickOpen = createQuickOpenPalette(React, primitives)
   const dialogs = createDialogs(React, primitives)
   const { CodekitPanel } = createCodekitPanel(React, primitives, {
     ...tree,
     ...editor,
+    ...history,
+    ...terminal,
     ...search,
     ...quickOpen,
     ...dialogs,

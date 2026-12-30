@@ -4,6 +4,7 @@
  * - client.editor.js：CodeMirror 6 运行时共享分片（已去除未使用的 lint/commands/search 共享导出）；
  * - client.quickopen.js：Quick Open 模糊打分器；
  * - client.search.js：全局搜索/替换共享纯函数；
+ * - client.terminal.js：极简底部集成终端运行时（xterm.js + FitAddon，按需加载）；
  * - client.lang.<name>.js：按扩展名懒加载的语言分片。
  */
 
@@ -43,6 +44,7 @@ async function bundle(entry, external = []) {
     minify: true,
     charset: 'utf8',
     treeShaking: true,
+    loader: { '.css': 'text' },
     external,
     logLevel: 'silent',
   })
@@ -106,6 +108,15 @@ if (searchExternal.length > 0) {
 const searchText = wrapStandalone('client.search.js', searchCode)
 await fs.writeFile(path.join(packageRoot, 'client.search.js'), searchText, 'utf8')
 summary.push({ file: 'client.search.js', bytes: Buffer.byteLength(searchText) })
+
+const terminalCode = await bundle(path.join(packageRoot, 'src', 'client', 'terminal', 'index.js'))
+const terminalExternal = externalRequires(terminalCode)
+if (terminalExternal.length > 0) {
+  throw new Error(`Terminal 分片不应引用外部模块：${terminalExternal.join(', ')}`)
+}
+const terminalText = wrapStandalone('client.terminal.js', terminalCode)
+await fs.writeFile(path.join(packageRoot, 'client.terminal.js'), terminalText, 'utf8')
+summary.push({ file: 'client.terminal.js', bytes: Buffer.byteLength(terminalText) })
 
 for (const name of LANGUAGE_CHUNKS) {
   const code = await bundle(path.join(editorSourceRoot, 'languages', `${name}.js`), SHARED_MODULES)

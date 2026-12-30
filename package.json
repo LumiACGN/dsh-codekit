@@ -1,7 +1,7 @@
 {
   "name": "@lumiacgn/dsh-codekit",
-  "version": "0.6.2",
-  "description": "Lightweight CodeMirror 6 code workbench (CodeKit) for DeepSeek Harness: lazy multi-workspace file explorer, context menu, inline create/rename, trash-safe delete, incremental path index, quick open, streaming search and scoped replace, lazy grammar chunks, and safe saves with zero runtime dependencies.",
+  "version": "0.7.0",
+  "description": "Lightweight CodeMirror 6 code workbench (CodeKit) for DeepSeek Harness: lazy multi-workspace file explorer, context menu, inline create/rename, trash-safe delete, incremental path index, quick open, streaming search and scoped replace, inline Git Blame, file history, minimal integrated terminal, lazy grammar chunks, and safe saves with zero runtime dependencies.",
   "type": "module",
   "author": "LumiACGN",
   "license": "SEE LICENSE IN LICENSE",
@@ -38,7 +38,7 @@
   "scripts": {
     "build": "node scripts/build-client.mjs",
     "pretest": "node scripts/build-client.mjs",
-    "test": "node --check index.js && node --check client.js && node --check src/host/fs-utils.js && node --check src/host/api.js && node --check src/host/tree.js && node --check src/host/path-index.js && node --check src/host/file-ops.js && node --check src/host/search-core.js && node --check src/host/search.js && node test/static-lint.test.mjs && node test/manifest.test.mjs && node test/api-security.test.mjs && node test/host-tree.test.mjs && node test/path-index.test.mjs && node test/file-ops.test.mjs && node test/search.test.mjs && node test/quickopen.test.mjs && node test/editor-runtime.test.mjs && node test/native-primitives.test.mjs && node test/client.test.mjs"
+    "test": "node --check index.js && node --check client.js && node --check src/host/fs-utils.js && node --check src/host/api.js && node --check src/host/tree.js && node --check src/host/path-index.js && node --check src/host/file-ops.js && node --check src/host/search-core.js && node --check src/host/search.js && node --check src/host/git.js && node --check src/host/terminal.js && node test/static-lint.test.mjs && node test/manifest.test.mjs && node test/api-security.test.mjs && node test/host-tree.test.mjs && node test/path-index.test.mjs && node test/file-ops.test.mjs && node test/search.test.mjs && node test/host-git.test.mjs && node test/host-terminal.test.mjs && node test/quickopen.test.mjs && node test/editor-runtime.test.mjs && node test/terminal-runtime.test.mjs && node test/native-primitives.test.mjs && node test/client.test.mjs"
   },
   "exports": {
     ".": "./index.js",
@@ -104,6 +104,8 @@
     "@lezer/lr": "1.4.14",
     "@replit/codemirror-indentation-markers": "6.5.3",
     "@shopify/lang-jsonc": "1.0.1",
+    "@xterm/addon-fit": "^0.10.0",
+    "@xterm/xterm": "^5.5.0",
     "esbuild": "0.28.2"
   }
 }

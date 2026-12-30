@@ -6,13 +6,19 @@
 
 import { apiStreamRequest } from './api.js'
 import {
+  BLAME_DEBOUNCE_MS,
+  BLAME_HOVER_DELAY_MS,
+  BLAME_MAX_FILE_BYTES,
   EDITOR_PREFERENCES,
   LARGE_FILE_BYTES_FALLBACK,
   MAX_FILE_BYTES_FALLBACK,
   PATH_INDEX_POLL_MS,
   PREF_EXTERNAL_EDITOR,
+  PREF_INLINE_BLAME,
   PREF_SHOW_IGNORED,
   PREF_SIDEBAR,
+  PREF_TERMINAL_HEIGHT,
+  PREF_TERMINAL_SHELL,
   PREF_WIDTH,
   RECENT_LIMIT,
   SEARCH_DEBOUNCE_MS,
@@ -23,9 +29,11 @@ import {
   absoluteNodePath,
   baseNameOf,
   clampSidebarWidth,
+  clampTerminalHeight,
   createStore,
   detectDarkMode,
   errorText,
+  formatRelativeTime,
   joinRelativePath,
   nodeKey,
   normalizeEditorPreference,
@@ -160,6 +168,9 @@ export function createController({
   const storedIgnored = storageGet(PREF_SHOW_IGNORED)
   const storedSidebar = storageGet(PREF_SIDEBAR)
   const storedEditorPref = normalizeEditorPreference(storageGet(PREF_EXTERNAL_EDITOR))
+  const storedInlineBlame = storageGet(PREF_INLINE_BLAME)
+  const storedTerminalShell = storageGet(PREF_TERMINAL_SHELL) ?? ''
+  const storedTerminalHeight = storageGet(PREF_TERMINAL_HEIGHT)
 
   const store = createStore({
     workspaces: [],
@@ -236,6 +247,21 @@ export function createController({
       loading: false,
       error: null,
     },
+    inlineBlameEnabled: storedInlineBlame !== '0',
+    blameHover: null,
+    historyTabs: {},
+    gitAction: null,
+    terminal: {
+      open: false,
+      height: clampTerminalHeight(storedTerminalHeight),
+      loadingRuntime: false,
+      runtimeError: null,
+      shells: [],
+      defaultShell: '',
+      selectedShell: storedTerminalShell,
+      sessions: [],
+      activeSessionId: null,
+    },
   })
 
   let booted = false
@@ -261,6 +287,9 @@ export function createController({
   let editorRuntimePromise = null
   let quickOpenRuntimePromise = null
   let searchRuntimePromise = null
+  let terminalRuntimePromise = null
+  let terminalRuntimeModule = null
+  let terminalShellsPromise = null
   let pathIndexPromise = null
   let pathIndexTimer = null
   let pathIndexEpoch = 0
@@ -270,6 +299,25 @@ export function createController({
   let searchAbort = null
   let searchTimer = null
   let searchFlushTimer = null
+  let blameTimer = null
+  let blameAbort = null
+  let blameHoverTimer = null
+  let blameHoverCloseTimer = null
+  let blameHoverAbort = null
+  let blameSeq = 0
+  const blameCache = new Map()
+  const nonGitDirs = new Map()
+  const lastCursorByTab = new Map()
+  const historyAborts = new Map()
+  const historyDiffAborts = new Map()
+  const terminalStreams = new Map()
+  const terminalInstances = new Map()
+  const terminalPendingWrites = new Map()
+  const terminalInputQueues = new Map()
+  const BLAME_CACHE_LIMIT = 64
+  const BLAME_CACHE_TTL_MS = 60_000
+  const NON_GIT_TTL_MS = 30_000
+  const TERMINAL_PENDING_MAX_BYTES = 64 * 1024
 
   function loadEditorRuntime() {
     if (editorRuntimePromise !== null) return editorRuntimePromise
@@ -307,6 +355,23 @@ export function createController({
     return searchRuntimePromise
   }
 
+  function loadTerminalRuntime() {
+    if (terminalRuntimeModule !== null) return Promise.resolve(terminalRuntimeModule)
+    if (terminalRuntimePromise !== null) return terminalRuntimePromise
+    if (typeof requireAsync !== 'function') return Promise.reject(new Error('终端运行时加载不可用'))
+    terminalRuntimePromise = Promise.resolve()
+      .then(() => requireAsync('./client.terminal.js'))
+      .then(mod => {
+        terminalRuntimeModule = mod
+        return mod
+      })
+      .catch(error => {
+        terminalRuntimePromise = null
+        throw error
+      })
+    return terminalRuntimePromise
+  }
+
   function patchFile(id, patch) {
     store.setState(prev => {
       const file = prev.files[id]
@@ -328,6 +393,254 @@ export function createController({
     if (editorManager !== null && typeof editorManager.setDarkMode === 'function') {
       editorManager.setDarkMode(editorDarkMode)
     }
+    for (const instance of terminalInstances.values()) {
+      try { instance.setDark?.(editorDarkMode) } catch { /* 忽略已销毁实例 */ }
+    }
+  }
+
+  function cancelPendingBlame() {
+    blameSeq += 1
+    if (blameTimer !== null) {
+      clearTimeout(blameTimer)
+      blameTimer = null
+    }
+    if (blameAbort !== null) {
+      blameAbort.abort()
+      blameAbort = null
+    }
+  }
+
+  function dismissBlameHover() {
+    if (blameHoverTimer !== null) {
+      clearTimeout(blameHoverTimer)
+      blameHoverTimer = null
+    }
+    if (blameHoverCloseTimer !== null) {
+      clearTimeout(blameHoverCloseTimer)
+      blameHoverCloseTimer = null
+    }
+    if (blameHoverAbort !== null) {
+      blameHoverAbort.abort()
+      blameHoverAbort = null
+    }
+    if (store.getState().blameHover !== null) store.setState({ blameHover: null })
+  }
+
+  function keepBlameHoverOpen() {
+    if (blameHoverCloseTimer !== null) {
+      clearTimeout(blameHoverCloseTimer)
+      blameHoverCloseTimer = null
+    }
+  }
+
+  function scheduleBlameHoverClose() {
+    if (blameHoverTimer !== null) {
+      clearTimeout(blameHoverTimer)
+      blameHoverTimer = null
+    }
+    if (blameHoverCloseTimer !== null) clearTimeout(blameHoverCloseTimer)
+    blameHoverCloseTimer = setTimeout(() => {
+      blameHoverCloseTimer = null
+      if (!disposed) dismissBlameHover()
+    }, 180)
+    blameHoverCloseTimer.unref?.()
+  }
+
+  function handleBlameHover(payload) {
+    if (disposed || payload === null || typeof payload !== 'object') return
+    if (!store.getState().inlineBlameEnabled || payload.data?.committed !== true) return
+    keepBlameHoverOpen()
+    if (blameHoverTimer !== null) clearTimeout(blameHoverTimer)
+    blameHoverTimer = setTimeout(() => {
+      blameHoverTimer = null
+      if (disposed) return
+      const state = store.getState()
+      if (!state.inlineBlameEnabled || state.activeTabId !== payload.tabId) return
+      const tab = state.tabs.find(item => item.id === payload.tabId)
+      if (tab === undefined || (tab.kind ?? 'file') !== 'file') return
+      if (blameHoverAbort !== null) {
+        blameHoverAbort.abort()
+        blameHoverAbort = null
+      }
+      const abort = new AbortController()
+      blameHoverAbort = abort
+      const hoverData = payload.data
+      store.setState({
+        blameHover: {
+          tabId: tab.id,
+          workspaceId: tab.workspaceId,
+          path: tab.path,
+          name: tab.name,
+          line: payload.line,
+          rect: payload.rect,
+          hash: hoverData.hash,
+          short: hoverData.short,
+          author: hoverData.author,
+          authorTime: hoverData.authorTime,
+          summary: hoverData.summary,
+          detail: null,
+          loadingDetail: true,
+        },
+      })
+      void request('gitCommitDetail', {
+        workspaceId: tab.workspaceId,
+        path: tab.path,
+        commit: hoverData.hash,
+      }, { signal: abort.signal }).then(detail => {
+        if (disposed || blameHoverAbort !== abort) return
+        blameHoverAbort = null
+        store.setState(prev => (prev.blameHover?.hash === hoverData.hash
+          ? { blameHover: { ...prev.blameHover, detail, loadingDetail: false } }
+          : {}))
+      }).catch(() => {
+        if (blameHoverAbort === abort) blameHoverAbort = null
+        if (!disposed) {
+          store.setState(prev => (prev.blameHover?.hash === hoverData.hash
+            ? { blameHover: { ...prev.blameHover, loadingDetail: false } }
+            : {}))
+        }
+      })
+    }, BLAME_HOVER_DELAY_MS)
+    blameHoverTimer.unref?.()
+  }
+
+  function invalidateBlameCacheForTab(tabId) {
+    const prefix = `${tabId}\u0000`
+    for (const key of blameCache.keys()) {
+      if (key.startsWith(prefix)) blameCache.delete(key)
+    }
+  }
+
+  function clearWorkspaceBlameCache(workspaceId) {
+    const state = store.getState()
+    for (const tab of state.tabs) {
+      if (tab.workspaceId === workspaceId) invalidateBlameCacheForTab(tab.id)
+    }
+    const dirPrefix = `${workspaceId}\u0000`
+    for (const key of nonGitDirs.keys()) {
+      if (key.startsWith(dirPrefix)) nonGitDirs.delete(key)
+    }
+  }
+
+  function readBlameCache(key) {
+    const entry = blameCache.get(key)
+    if (entry === undefined) return undefined
+    if (Date.now() - entry.at > BLAME_CACHE_TTL_MS) {
+      blameCache.delete(key)
+      return undefined
+    }
+    blameCache.delete(key)
+    blameCache.set(key, entry)
+    return entry.value
+  }
+
+  function writeBlameCache(key, value) {
+    if (blameCache.has(key)) blameCache.delete(key)
+    blameCache.set(key, { value, at: Date.now() })
+    while (blameCache.size > BLAME_CACHE_LIMIT) {
+      const oldest = blameCache.keys().next().value
+      if (oldest === undefined) break
+      blameCache.delete(oldest)
+    }
+  }
+
+  function formatBlameGhost(data) {
+    if (data?.committed !== true) return t('blameUncommitted')
+    const author = data.author || 'Unknown'
+    const relative = formatRelativeTime(data.authorTime, editorLocale)
+    const summary = data.summary || data.short || ''
+    const head = relative ? `${author}, ${relative}` : author
+    return summary ? `${head} • ${summary}` : head
+  }
+
+  function handleCursorLineChange({ id, line, lineDirty, readOnly }) {
+    if (disposed || readOnly === true) return
+    lastCursorByTab.set(id, { line, lineDirty: lineDirty === true })
+    const state = store.getState()
+    if (id !== state.activeTabId) return
+    cancelPendingBlame()
+    dismissBlameHover()
+    const tab = state.tabs.find(item => item.id === id)
+    const file = state.files[id]
+    if (tab === undefined || (tab.kind ?? 'file') !== 'file' || file?.status !== 'text') return
+    if (!state.inlineBlameEnabled || file.large === true || (Number(file.size) || 0) > BLAME_MAX_FILE_BYTES) {
+      editorManager?.setBlameDecoration?.(id, null)
+      return
+    }
+    if (lineDirty === true) {
+      editorManager?.setBlameDecoration?.(id, {
+        line,
+        text: t('blameUncommitted'),
+        data: { committed: false },
+      })
+      return
+    }
+    const dirKey = `${tab.workspaceId}\u0000${parentPathOf(tab.path)}`
+    const nonGitAt = nonGitDirs.get(dirKey)
+    if (nonGitAt !== undefined) {
+      if (Date.now() - nonGitAt <= NON_GIT_TTL_MS) return
+      nonGitDirs.delete(dirKey)
+    }
+    const cacheKey = `${id}\u0000${Math.trunc(Number(file.mtimeMs) || 0)}\u0000${line}`
+    const cached = readBlameCache(cacheKey)
+    if (cached !== undefined) {
+      if (cached.supported !== false) {
+        editorManager?.setBlameDecoration?.(id, {
+          line,
+          text: formatBlameGhost(cached),
+          data: cached,
+        })
+      }
+      return
+    }
+    const seq = blameSeq
+    blameTimer = setTimeout(() => {
+      blameTimer = null
+      if (disposed || seq !== blameSeq) return
+      const current = store.getState()
+      if (!current.inlineBlameEnabled || current.activeTabId !== id) return
+      const abort = new AbortController()
+      blameAbort = abort
+      void request('gitBlameLine', {
+        workspaceId: tab.workspaceId,
+        path: tab.path,
+        line,
+      }, { signal: abort.signal }).then(res => {
+        if (disposed || seq !== blameSeq || blameAbort !== abort) return
+        blameAbort = null
+        if (res?.supported === false) {
+          if (res.reason === 'not-git-repo') nonGitDirs.set(dirKey, Date.now())
+          return
+        }
+        writeBlameCache(cacheKey, res)
+        if (store.getState().activeTabId !== id || !store.getState().inlineBlameEnabled) return
+        editorManager?.setBlameDecoration?.(id, {
+          line,
+          text: formatBlameGhost(res),
+          data: res,
+        })
+      }).catch(() => {
+        if (blameAbort === abort) blameAbort = null
+      })
+    }, BLAME_DEBOUNCE_MS)
+    blameTimer.unref?.()
+  }
+
+  function toggleInlineBlame() {
+    const next = !store.getState().inlineBlameEnabled
+    store.setState({ inlineBlameEnabled: next })
+    storageSet(PREF_INLINE_BLAME, next ? '1' : '0')
+    cancelPendingBlame()
+    dismissBlameHover()
+    if (!next) {
+      editorManager?.clearAllBlameDecorations?.()
+      return
+    }
+    const activeId = store.getState().activeTabId
+    if (activeId !== null) {
+      const cursor = lastCursorByTab.get(activeId) ?? { line: 1, lineDirty: false }
+      handleCursorLineChange({ id: activeId, line: cursor.line, lineDirty: cursor.lineDirty, readOnly: false })
+    }
   }
 
   function ensureEditorManager(runtime) {
@@ -339,6 +652,9 @@ export function createController({
       onDirtyChange: (id, dirty) => {
         patchFile(id, file => (file.dirty === dirty ? null : { dirty }))
       },
+      onCursorLineChange: payload => handleCursorLineChange(payload),
+      onBlameHover: payload => handleBlameHover(payload),
+      onBlameHoverLeave: () => scheduleBlameHoverClose(),
     })
     return editorManager
   }
@@ -2431,21 +2747,12 @@ export function createController({
     }
   }
 
-  async function copyNodePath(target, absolute) {
-    if (disposed || target === null || typeof target !== 'object') return false
-    const state = store.getState()
-    const workspaceId = target.workspaceId
-    const relativePath = target.path ?? target.relativePath ?? ''
-    let text = relativePath
-    if (absolute === true) {
-      const workspace = state.workspaces.find(item => item.id === workspaceId)
-      if (workspace === undefined) return false
-      text = absoluteNodePath(workspace.path, relativePath)
-    }
+  async function copyText(text, successMessage = null) {
+    const value = String(text ?? '')
     let copied = false
     try {
       if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-        await navigator.clipboard.writeText(text)
+        await navigator.clipboard.writeText(value)
         copied = true
       }
     } catch {
@@ -2454,7 +2761,7 @@ export function createController({
     if (!copied && typeof document !== 'undefined' && typeof document.createElement === 'function') {
       try {
         const area = document.createElement('textarea')
-        area.value = text
+        area.value = value
         area.setAttribute('readonly', '')
         area.style.position = 'fixed'
         area.style.opacity = '0'
@@ -2466,8 +2773,26 @@ export function createController({
         copied = false
       }
     }
-    flashFileNotice(copied ? t('fileOpCopied') : t('fileOpCopyFailed'), copied ? 'success' : 'error')
+    if (copied) {
+      if (typeof successMessage === 'string' && successMessage.length > 0) flashFileNotice(successMessage, 'success')
+    } else {
+      flashFileNotice(t('fileOpCopyFailed'), 'error')
+    }
     return copied
+  }
+
+  async function copyNodePath(target, absolute) {
+    if (disposed || target === null || typeof target !== 'object') return false
+    const state = store.getState()
+    const workspaceId = target.workspaceId
+    const relativePath = target.path ?? target.relativePath ?? ''
+    let text = relativePath
+    if (absolute === true) {
+      const workspace = state.workspaces.find(item => item.id === workspaceId)
+      if (workspace === undefined) return false
+      text = absoluteNodePath(workspace.path, relativePath)
+    }
+    return copyText(text, t('fileOpCopied'))
   }
 
   async function revealTreeNode(target) {
@@ -2489,6 +2814,7 @@ export function createController({
 
   function openEditorSettings(initialError = null) {
     if (disposed) return
+    void loadTerminalShells()
     store.setState(prev => ({
       editorSettings: {
         ...prev.editorSettings,
@@ -2781,6 +3107,26 @@ export function createController({
   function dispose() {
     if (disposed) return
     disposed = true
+    cancelPendingBlame()
+    dismissBlameHover()
+    blameCache.clear()
+    nonGitDirs.clear()
+    lastCursorByTab.clear()
+    for (const abort of historyAborts.values()) abort.abort()
+    historyAborts.clear()
+    for (const abort of historyDiffAborts.values()) abort.abort()
+    historyDiffAborts.clear()
+    for (const abort of terminalStreams.values()) abort.abort()
+    terminalStreams.clear()
+    terminalPendingWrites.clear()
+    terminalInputQueues.clear()
+    for (const instance of terminalInstances.values()) {
+      try { instance.dispose?.() } catch { /* 忽略已销毁实例 */ }
+    }
+    terminalInstances.clear()
+    for (const session of store.getState().terminal.sessions) {
+      void Promise.resolve(request('terminalClose', { sessionId: session.sessionId })).catch(() => {})
+    }
     if (editorManager !== null) {
       editorManager.dispose()
       editorManager = null
@@ -2903,12 +3249,16 @@ export function createController({
 
   function activateTab(id) {
     if (!store.getState().tabs.some(tab => tab.id === id)) return
+    cancelPendingBlame()
+    dismissBlameHover()
     store.setState({ activeTabId: id })
   }
 
   function closeTabsNow(removeIds, preferredActive) {
     const remove = removeIds instanceof Set ? removeIds : new Set(removeIds)
     if (remove.size === 0) return
+    cancelPendingBlame()
+    dismissBlameHover()
     for (const id of remove) {
       fileSequences.delete(id)
       const controller = fileAborts.get(id)
@@ -2916,6 +3266,18 @@ export function createController({
         controller.abort()
         fileAborts.delete(id)
       }
+      const histAbort = historyAborts.get(id)
+      if (histAbort !== undefined) {
+        histAbort.abort()
+        historyAborts.delete(id)
+      }
+      const diffAbort = historyDiffAborts.get(id)
+      if (diffAbort !== undefined) {
+        diffAbort.abort()
+        historyDiffAborts.delete(id)
+      }
+      lastCursorByTab.delete(id)
+      invalidateBlameCacheForTab(id)
       if (editorManager !== null) editorManager.closeTab(id)
       editorOwners.delete(id)
       pendingRevealLines.delete(id)
@@ -2942,8 +3304,12 @@ export function createController({
       }
       if (tabs.length === 0) activeTabId = null
       const files = { ...prev.files }
-      for (const id of remove) delete files[id]
-      return { tabs, activeTabId, files, pendingClose: null }
+      const historyTabs = { ...prev.historyTabs }
+      for (const id of remove) {
+        delete files[id]
+        delete historyTabs[id]
+      }
+      return { tabs, activeTabId, files, historyTabs, pendingClose: null }
     })
   }
 
@@ -3041,7 +3407,7 @@ export function createController({
     return { status: 'error', error: t('invalidFileResponse') }
   }
 
-  async function prepareEditor(id, sequence, path, size, text) {
+  async function prepareEditor(id, sequence, path, size, text, options = {}) {
     try {
       const runtime = await loadEditorRuntime()
       if (disposed) return
@@ -3053,6 +3419,7 @@ export function createController({
         path,
         doc: text,
         large: size > current.largeFileBytes,
+        readOnly: options.readOnly === true,
       })
       current = store.getState()
       if (disposed || fileSequences.get(id) !== sequence || !current.tabs.some(tab => tab.id === id)) {
@@ -3169,6 +3536,7 @@ export function createController({
       const current = store.getState()
       if (!current.tabs.some(item => item.id === id) || current.files[id] === undefined) return false
       manager.markSaved(id, snapshot)
+      invalidateBlameCacheForTab(id)
       patchFile(id, {
         saving: false,
         saveError: null,
@@ -3199,6 +3567,7 @@ export function createController({
     if (!state.tabs.some(tab => tab.id === id)) {
       const tab = {
         id,
+        kind: 'file',
         workspaceId: node.workspaceId,
         workspaceTitle,
         path: node.path,
@@ -3214,6 +3583,595 @@ export function createController({
       return
     }
     await loadFile(id, node.workspaceId, node.path)
+  }
+
+  // ------------------------------------------------------------ 单文件 Git 提交历史与操作
+
+  function patchHistoryTab(tabId, patch) {
+    store.setState(prev => {
+      const current = prev.historyTabs[tabId]
+      if (current === undefined) return {}
+      const value = typeof patch === 'function' ? patch(current) : patch
+      if (value === null || value === undefined) return {}
+      return { historyTabs: { ...prev.historyTabs, [tabId]: { ...current, ...value } } }
+    })
+  }
+
+  async function runHistorySearch(tabId, options = {}) {
+    const state = store.getState()
+    const tab = state.tabs.find(item => item.id === tabId && item.kind === 'history')
+    const current = state.historyTabs[tabId]
+    if (disposed || tab === undefined || current === undefined) return null
+    const previousAbort = historyAborts.get(tabId)
+    if (previousAbort !== undefined) previousAbort.abort()
+    const abort = new AbortController()
+    historyAborts.set(tabId, abort)
+    const page = Number.isInteger(options.page) && options.page >= 1 ? options.page : (current.page ?? 1)
+    patchHistoryTab(tabId, { loading: true, error: null, page })
+    try {
+      const data = await request('gitFileHistory', {
+        workspaceId: tab.workspaceId,
+        path: tab.path,
+        page,
+        pageSize: current.pageSize ?? 25,
+        query: current.query ?? '',
+        branch: current.branch ?? '',
+        author: current.author ?? '__all__',
+      }, { signal: abort.signal })
+      if (disposed || historyAborts.get(tabId) !== abort) return null
+      historyAborts.delete(tabId)
+      if (data?.isRepo === false) {
+        patchHistoryTab(tabId, { loading: false, notRepo: true, commits: [], hasPrev: false, hasNext: false })
+        return data
+      }
+      patchHistoryTab(tabId, {
+        loading: false,
+        notRepo: false,
+        commits: Array.isArray(data?.commits) ? data.commits : [],
+        page: Number(data?.page) || page,
+        hasPrev: data?.hasPrev === true,
+        hasNext: data?.hasNext === true,
+        currentBranch: typeof data?.currentBranch === 'string' && data.currentBranch ? data.currentBranch : current.currentBranch,
+      })
+      return data
+    } catch (error) {
+      if (historyAborts.get(tabId) === abort) historyAborts.delete(tabId)
+      if (disposed || error?.name === 'AbortError') return null
+      patchHistoryTab(tabId, { loading: false, error: errorText(error) })
+      return null
+    }
+  }
+
+  function setHistoryFilter(tabId, patch) {
+    if (patch === null || typeof patch !== 'object') return
+    const next = {}
+    if (typeof patch.query === 'string') next.query = patch.query
+    if (typeof patch.branch === 'string') next.branch = patch.branch
+    if (typeof patch.author === 'string') next.author = patch.author
+    if (Object.keys(next).length > 0) patchHistoryTab(tabId, next)
+  }
+
+  function clearHistoryFilters(tabId) {
+    patchHistoryTab(tabId, { query: '', branch: '', author: '__all__', page: 1 })
+    return runHistorySearch(tabId, { page: 1 })
+  }
+
+  async function refreshHistory(tabId) {
+    const tab = store.getState().tabs.find(item => item.id === tabId && item.kind === 'history')
+    if (disposed || tab === undefined) return
+    const meta = await request('gitFileHistoryMeta', {
+      workspaceId: tab.workspaceId,
+      path: tab.path,
+    }).catch(() => null)
+    if (!disposed && meta !== null) {
+      if (meta.isRepo === false) {
+        patchHistoryTab(tabId, { loading: false, notRepo: true, commits: [], branches: [], authors: [] })
+        return
+      }
+      patchHistoryTab(tabId, {
+        notRepo: false,
+        currentBranch: meta.currentBranch ?? '',
+        branches: Array.isArray(meta.branches) ? meta.branches : [],
+        authors: Array.isArray(meta.authors) ? meta.authors : [],
+      })
+    }
+    await runHistorySearch(tabId, { page: 1 })
+  }
+
+  async function selectHistoryCommit(tabId, commit, mode = 'commit') {
+    const tab = store.getState().tabs.find(item => item.id === tabId && item.kind === 'history')
+    if (disposed || tab === undefined || commit === null || typeof commit !== 'object') return null
+    const hash = typeof commit.hash === 'string' ? commit.hash : ''
+    if (hash === '') return null
+    const previousAbort = historyDiffAborts.get(tabId)
+    if (previousAbort !== undefined) previousAbort.abort()
+    const abort = new AbortController()
+    historyDiffAborts.set(tabId, abort)
+    const filePath = typeof commit.filePath === 'string' && commit.filePath ? commit.filePath : tab.path
+    patchHistoryTab(tabId, {
+      selectedCommit: hash,
+      diff: { commit: hash, filePath, mode, loading: true, error: null, text: '', added: 0, removed: 0, binary: false, empty: false, truncated: false },
+    })
+    try {
+      const data = await request('gitFileCommitDiff', {
+        workspaceId: tab.workspaceId,
+        path: tab.path,
+        commit: hash,
+        filePath,
+        mode,
+      }, { signal: abort.signal })
+      if (disposed || historyDiffAborts.get(tabId) !== abort) return null
+      historyDiffAborts.delete(tabId)
+      patchHistoryTab(tabId, {
+        diff: {
+          commit: hash,
+          filePath: data?.filePath ?? filePath,
+          mode,
+          loading: false,
+          error: null,
+          text: data?.text ?? '',
+          added: Number(data?.added) || 0,
+          removed: Number(data?.removed) || 0,
+          binary: data?.binary === true,
+          empty: data?.empty === true,
+          truncated: data?.truncated === true,
+        },
+      })
+      return data
+    } catch (error) {
+      if (historyDiffAborts.get(tabId) === abort) historyDiffAborts.delete(tabId)
+      if (disposed || error?.name === 'AbortError') return null
+      patchHistoryTab(tabId, {
+        diff: { commit: hash, filePath, mode, loading: false, error: errorText(error), text: '', added: 0, removed: 0, binary: false, empty: false, truncated: false },
+      })
+      return null
+    }
+  }
+
+  function closeHistoryDiff(tabId) {
+    const abort = historyDiffAborts.get(tabId)
+    if (abort !== undefined) {
+      abort.abort()
+      historyDiffAborts.delete(tabId)
+    }
+    patchHistoryTab(tabId, { diff: null, selectedCommit: null })
+  }
+
+  async function openFileHistory(target, options = {}) {
+    if (disposed || target === null || typeof target !== 'object') return false
+    const workspaceId = target.workspaceId
+    const relativePath = String(target.path ?? target.relativePath ?? '')
+    if (typeof workspaceId !== 'string' || workspaceId === '' || relativePath === '') return false
+    const fileName = target.name || baseNameOf(relativePath)
+    const tabId = `history:${nodeKey(workspaceId, relativePath)}`
+    const state = store.getState()
+    const workspace = state.workspaces.find(item => item.id === workspaceId)
+    const workspaceTitle = workspace?.title ?? workspaceId
+    cancelPendingBlame()
+    dismissBlameHover()
+    if (!state.tabs.some(tab => tab.id === tabId)) {
+      const tab = {
+        id: tabId,
+        kind: 'history',
+        workspaceId,
+        workspaceTitle,
+        path: relativePath,
+        targetName: fileName,
+        name: t('historyTabTitle', { name: fileName }),
+      }
+      store.setState(prev => ({
+        tabs: [...prev.tabs, tab],
+        activeTabId: tabId,
+        historyTabs: {
+          ...prev.historyTabs,
+          [tabId]: {
+            loading: true,
+            notRepo: false,
+            error: null,
+            query: '',
+            branch: '',
+            author: '__all__',
+            currentBranch: '',
+            branches: [],
+            authors: [],
+            commits: [],
+            page: 1,
+            pageSize: 25,
+            hasPrev: false,
+            hasNext: false,
+            selectedCommit: null,
+            diff: null,
+          },
+        },
+      }))
+      await refreshHistory(tabId)
+    } else {
+      store.setState({ activeTabId: tabId })
+    }
+    if (typeof options.selectCommit === 'string' && options.selectCommit.length > 0) {
+      await selectHistoryCommit(
+        tabId,
+        { hash: options.selectCommit, filePath: relativePath },
+        options.diffMode === 'worktree' ? 'worktree' : 'commit',
+      )
+    }
+    return true
+  }
+
+  async function openRevisionTab({ workspaceId, path: filePath, name, commit, filePath: revisionPath }) {
+    if (disposed || typeof workspaceId !== 'string' || typeof commit !== 'string' || commit === '') return false
+    const targetPath = typeof revisionPath === 'string' && revisionPath ? revisionPath : filePath
+    const short = commit.slice(0, 7)
+    const tabId = `rev:${workspaceId}\u0000${short}\u0000${targetPath}`
+    const state = store.getState()
+    const workspace = state.workspaces.find(item => item.id === workspaceId)
+    const workspaceTitle = workspace?.title ?? workspaceId
+    cancelPendingBlame()
+    dismissBlameHover()
+    if (!state.tabs.some(tab => tab.id === tabId)) {
+      const displayName = `${baseNameOf(targetPath || name || filePath)}@${short}`
+      store.setState(prev => ({
+        tabs: [...prev.tabs, {
+          id: tabId,
+          kind: 'revision',
+          readOnly: true,
+          commit,
+          commitShort: short,
+          workspaceId,
+          workspaceTitle,
+          path: targetPath,
+          name: displayName,
+        }],
+        activeTabId: tabId,
+        files: { ...prev.files, [tabId]: { status: 'loading' } },
+      }))
+    } else {
+      store.setState({ activeTabId: tabId })
+      const existing = store.getState().files[tabId]
+      if (existing !== undefined && existing.status !== 'error') return true
+    }
+    const sequence = fileSequence + 1
+    fileSequence = sequence
+    fileSequences.set(tabId, sequence)
+    try {
+      const data = await request('gitFileCommitContent', {
+        workspaceId,
+        path: filePath,
+        commit,
+        filePath: targetPath,
+      })
+      if (disposed || fileSequences.get(tabId) !== sequence) return false
+      let fileState = null
+      store.setState(prev => {
+        if (!prev.tabs.some(tab => tab.id === tabId)) return {}
+        fileState = resultToFile(data, prev)
+        return { files: { ...prev.files, [tabId]: fileState } }
+      })
+      if (fileState !== null && fileState.status === 'text') {
+        await prepareEditor(tabId, sequence, targetPath, fileState.size, fileState.text, { readOnly: true })
+      }
+      return true
+    } catch (error) {
+      if (disposed || fileSequences.get(tabId) !== sequence) return false
+      store.setState(prev => (prev.tabs.some(tab => tab.id === tabId)
+        ? { files: { ...prev.files, [tabId]: { status: 'error', error: errorText(error) } } }
+        : {}))
+      return false
+    }
+  }
+
+  function requestGitAction(action) {
+    if (disposed || action === null || typeof action !== 'object') return
+    store.setState({
+      gitAction: {
+        ...action,
+        name: '',
+        message: '',
+        checkout: false,
+        busy: false,
+        error: null,
+      },
+    })
+  }
+
+  function setGitActionField(field, value) {
+    if (field !== 'name' && field !== 'message' && field !== 'checkout') return
+    store.setState(prev => (prev.gitAction === null || prev.gitAction.busy
+      ? {}
+      : { gitAction: { ...prev.gitAction, [field]: field === 'checkout' ? Boolean(value) : String(value ?? ''), error: null } }))
+  }
+
+  function cancelGitAction() {
+    store.setState(prev => (prev.gitAction === null || prev.gitAction.busy ? {} : { gitAction: null }))
+  }
+
+  async function confirmGitAction() {
+    const action = store.getState().gitAction
+    if (disposed || action === null || action.busy) return false
+    if ((action.action === 'tag' || action.action === 'branch') && action.name.trim() === '') {
+      store.setState(prev => (prev.gitAction === null ? {} : { gitAction: { ...prev.gitAction, error: t('gitRefNameRequired') } }))
+      return false
+    }
+    store.setState(prev => (prev.gitAction === null ? {} : { gitAction: { ...prev.gitAction, busy: true, error: null } }))
+    try {
+      if (action.action === 'soft' || action.action === 'hard') {
+        await request('gitReset', {
+          workspaceId: action.workspaceId,
+          path: action.path,
+          commit: action.commit,
+          mode: action.action,
+        })
+        clearWorkspaceBlameCache(action.workspaceId)
+        const state = store.getState()
+        for (const tab of state.tabs) {
+          if (tab.workspaceId === action.workspaceId && (tab.kind ?? 'file') === 'file' && state.files[tab.id]?.dirty !== true) {
+            void loadFile(tab.id, tab.workspaceId, tab.path).catch(() => {})
+          }
+        }
+        store.setState({ gitAction: null })
+        flashFileNotice(t(action.action === 'soft' ? 'gitActionDoneSoft' : 'gitActionDoneHard', { short: action.short }), 'success')
+        if (action.tabId) await refreshHistory(action.tabId)
+        return true
+      }
+      if (action.action === 'tag') {
+        const name = action.name.trim()
+        await request('gitCreateTag', {
+          workspaceId: action.workspaceId,
+          path: action.path,
+          commit: action.commit,
+          name,
+          message: action.message.trim(),
+        })
+        store.setState({ gitAction: null })
+        flashFileNotice(t('gitActionDoneTag', { name }), 'success')
+        return true
+      }
+      if (action.action === 'branch') {
+        const name = action.name.trim()
+        await request('gitCreateBranch', {
+          workspaceId: action.workspaceId,
+          path: action.path,
+          commit: action.commit,
+          name,
+          checkout: action.checkout === true,
+        })
+        store.setState({ gitAction: null })
+        flashFileNotice(t('gitActionDoneBranch', { name }), 'success')
+        if (action.checkout === true) {
+          clearWorkspaceBlameCache(action.workspaceId)
+          if (action.tabId) await refreshHistory(action.tabId)
+        }
+        return true
+      }
+      store.setState({ gitAction: null })
+      return false
+    } catch (error) {
+      if (disposed) return false
+      const message = t('gitActionFailed', { message: errorText(error) })
+      store.setState(prev => (prev.gitAction === null ? {} : { gitAction: { ...prev.gitAction, busy: false, error: message } }))
+      return false
+    }
+  }
+
+  // ------------------------------------------------------------ 极简底部集成终端（彻底懒启动）
+
+  function patchTerminal(patch) {
+    store.setState(prev => ({
+      terminal: { ...prev.terminal, ...(typeof patch === 'function' ? patch(prev.terminal) : patch) },
+    }))
+  }
+
+  function loadTerminalShells() {
+    if (disposed) return Promise.resolve(null)
+    if (terminalShellsPromise !== null) return terminalShellsPromise
+    terminalShellsPromise = Promise.resolve()
+      .then(() => request('terminalShells', {}))
+      .then(data => {
+        if (disposed) return null
+        const shells = Array.isArray(data?.shells) ? data.shells : []
+        const defaultShell = typeof data?.defaultShell === 'string' ? data.defaultShell : ''
+        patchTerminal(prev => ({
+          shells,
+          defaultShell,
+          selectedShell: prev.selectedShell || defaultShell,
+        }))
+        return data
+      })
+      .catch(() => null)
+      .finally(() => {
+        terminalShellsPromise = null
+      })
+    return terminalShellsPromise
+  }
+
+  function appendTerminalOutput(sessionId, text) {
+    const instance = terminalInstances.get(sessionId)
+    if (instance !== undefined) {
+      instance.write(text)
+      return
+    }
+    const existing = terminalPendingWrites.get(sessionId) ?? ''
+    let next = existing + text
+    if (next.length > TERMINAL_PENDING_MAX_BYTES) next = next.slice(-TERMINAL_PENDING_MAX_BYTES)
+    terminalPendingWrites.set(sessionId, next)
+  }
+
+  function registerTerminalInstance(sessionId, instance) {
+    terminalInstances.set(sessionId, instance)
+    const pending = terminalPendingWrites.get(sessionId)
+    if (typeof pending === 'string' && pending.length > 0) {
+      terminalPendingWrites.delete(sessionId)
+      instance.write(pending)
+    }
+  }
+
+  function unregisterTerminalInstance(sessionId) {
+    terminalInstances.delete(sessionId)
+  }
+
+  function startTerminalStream(sessionId) {
+    const previous = terminalStreams.get(sessionId)
+    if (previous !== undefined) previous.abort()
+    const abort = new AbortController()
+    terminalStreams.set(sessionId, abort)
+    void streamSearch('terminalStream', { sessionId, replay: false }, {
+      signal: abort.signal,
+      onEvent: event => {
+        if (disposed || terminalStreams.get(sessionId) !== abort) return
+        if (event?.type === 'data' && typeof event.data === 'string') {
+          appendTerminalOutput(sessionId, event.data)
+        } else if (event?.type === 'exit') {
+          appendTerminalOutput(sessionId, `\r\n${t('terminalExited', { code: event.code ?? 0 })}\r\n`)
+          patchTerminal(prev => ({
+            sessions: prev.sessions.map(item => (item.sessionId === sessionId ? { ...item, exited: true } : item)),
+          }))
+        }
+      },
+    }).catch(() => {
+      // 断开或主动取消时静默收尾。
+    }).finally(() => {
+      if (terminalStreams.get(sessionId) === abort) terminalStreams.delete(sessionId)
+    })
+  }
+
+  async function createTerminalSession(options = {}) {
+    if (disposed) return null
+    patchTerminal({ open: true, loadingRuntime: terminalRuntimeModule === null, runtimeError: null })
+    try {
+      await loadTerminalRuntime()
+      if (disposed) return null
+      patchTerminal({ loadingRuntime: false, runtimeError: null })
+    } catch (error) {
+      if (!disposed) patchTerminal({ loadingRuntime: false, runtimeError: errorText(error) })
+      return null
+    }
+    if (store.getState().terminal.shells.length === 0) await loadTerminalShells()
+    if (disposed) return null
+    const state = store.getState()
+    const activeTab = state.tabs.find(tab => tab.id === state.activeTabId) ?? null
+    const workspaceId = typeof options.workspaceId === 'string' && options.workspaceId !== ''
+      ? options.workspaceId
+      : (activeTab?.workspaceId ?? state.workspaces[0]?.id ?? '')
+    if (workspaceId === '') return null
+    const relativePath = typeof options.relativePath === 'string' ? options.relativePath : ''
+    const shell = typeof options.shell === 'string' && options.shell !== ''
+      ? options.shell
+      : (state.terminal.selectedShell || undefined)
+    try {
+      const session = await request('terminalCreate', {
+        workspaceId,
+        relativePath,
+        ...(shell !== undefined ? { shell } : {}),
+        cols: 100,
+        rows: 24,
+      })
+      if (disposed) {
+        void Promise.resolve(request('terminalClose', { sessionId: session.sessionId })).catch(() => {})
+        return null
+      }
+      const record = { ...session, exited: false }
+      patchTerminal(prev => ({
+        open: true,
+        sessions: [...prev.sessions, record],
+        activeSessionId: record.sessionId,
+      }))
+      startTerminalStream(record.sessionId)
+      return record
+    } catch (error) {
+      if (!disposed) flashFileNotice(errorText(error), 'error')
+      return null
+    }
+  }
+
+  async function toggleTerminal() {
+    const terminal = store.getState().terminal
+    if (terminal.open) {
+      hideTerminal()
+      return
+    }
+    patchTerminal({ open: true })
+    if (terminal.sessions.length === 0) await createTerminalSession()
+    else if (terminal.shells.length === 0) await loadTerminalShells()
+  }
+
+  function hideTerminal() {
+    patchTerminal({ open: false })
+  }
+
+  function openTerminalInWorkspace(workspaceId, relativePath = '') {
+    closeTreeContextMenu()
+    return createTerminalSession({ workspaceId, relativePath })
+  }
+
+  function sendTerminalInput(sessionId, data) {
+    if (disposed || typeof data !== 'string' || data.length === 0) return
+    const previous = terminalInputQueues.get(sessionId) ?? Promise.resolve()
+    const next = previous
+      .then(() => request('terminalInput', { sessionId, data }))
+      .catch(() => {})
+    terminalInputQueues.set(sessionId, next)
+    void next.finally(() => {
+      if (terminalInputQueues.get(sessionId) === next) terminalInputQueues.delete(sessionId)
+    })
+  }
+
+  async function resizeTerminalSession(sessionId, cols, rows) {
+    if (disposed) return
+    const session = store.getState().terminal.sessions.find(item => item.sessionId === sessionId)
+    if (session === undefined || session.exited === true) return
+    await request('terminalResize', { sessionId, cols, rows }).catch(() => {})
+  }
+
+  function clearTerminalSession(sessionId) {
+    terminalInstances.get(sessionId)?.clear?.()
+  }
+
+  function selectTerminalSession(sessionId) {
+    if (!store.getState().terminal.sessions.some(item => item.sessionId === sessionId)) return
+    patchTerminal({ activeSessionId: sessionId })
+  }
+
+  async function closeTerminalSession(sessionId) {
+    const stream = terminalStreams.get(sessionId)
+    if (stream !== undefined) {
+      stream.abort()
+      terminalStreams.delete(sessionId)
+    }
+    terminalPendingWrites.delete(sessionId)
+    terminalInputQueues.delete(sessionId)
+    const instance = terminalInstances.get(sessionId)
+    if (instance !== undefined) {
+      terminalInstances.delete(sessionId)
+      try { instance.dispose?.() } catch { /* 忽略 */ }
+    }
+    patchTerminal(prev => {
+      const idx = prev.sessions.findIndex(item => item.sessionId === sessionId)
+      if (idx < 0) return {}
+      const sessions = prev.sessions.filter(item => item.sessionId !== sessionId)
+      let activeSessionId = prev.activeSessionId
+      if (activeSessionId === sessionId) {
+        activeSessionId = sessions[idx]?.sessionId ?? sessions[idx - 1]?.sessionId ?? null
+      }
+      return { sessions, activeSessionId }
+    })
+    await Promise.resolve(request('terminalClose', { sessionId })).catch(() => {})
+  }
+
+  function setTerminalHeight(value) {
+    patchTerminal({ height: clampTerminalHeight(value) })
+  }
+
+  function commitTerminalHeight() {
+    storageSet(PREF_TERMINAL_HEIGHT, store.getState().terminal.height)
+  }
+
+  function setTerminalShell(shellId) {
+    const next = typeof shellId === 'string' ? shellId.trim() : ''
+    if (next === '') return false
+    storageSet(PREF_TERMINAL_SHELL, next)
+    patchTerminal({ selectedShell: next })
+    flashFileNotice(t('terminalShellSaved'), 'success')
+    return true
   }
 
   return {
@@ -3263,6 +4221,7 @@ export function createController({
     requestDeleteEntry,
     cancelDelete,
     confirmDelete,
+    copyText,
     copyNodePath,
     revealTreeNode,
     openEditorSettings,
@@ -3285,6 +4244,39 @@ export function createController({
     retryEditor,
     reportEditorError,
     notifyEditorMounted,
+    toggleInlineBlame,
+    keepBlameHoverOpen,
+    scheduleBlameHoverClose,
+    dismissBlameHover,
+    openFileHistory,
+    setHistoryFilter,
+    runHistorySearch,
+    clearHistoryFilters,
+    refreshHistory,
+    selectHistoryCommit,
+    closeHistoryDiff,
+    openRevisionTab,
+    requestGitAction,
+    setGitActionField,
+    cancelGitAction,
+    confirmGitAction,
+    loadTerminalRuntime,
+    getTerminalRuntime: () => terminalRuntimeModule,
+    loadTerminalShells,
+    toggleTerminal,
+    hideTerminal,
+    openTerminalInWorkspace,
+    createTerminalSession,
+    registerTerminalInstance,
+    unregisterTerminalInstance,
+    sendTerminalInput,
+    resizeTerminalSession,
+    clearTerminalSession,
+    selectTerminalSession,
+    closeTerminalSession,
+    setTerminalHeight,
+    commitTerminalHeight,
+    setTerminalShell,
     getEditorManager: () => editorManager,
     setEditorLocale,
     setDarkMode,

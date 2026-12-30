@@ -1,8 +1,8 @@
 # Third-party notices
 
-The built browser chunks (`client.editor.js` and `client.lang.*.js`) bundle the
-following MIT-licensed libraries. `esbuild` is used only at build time and is
-not distributed in this package.
+The built browser chunks (`client.editor.js`, `client.terminal.js`, and
+`client.lang.*.js`) bundle the following MIT-licensed libraries. `esbuild` is
+used only at build time and is not distributed in this package.
 
 ## CodeMirror and Lezer
 
@@ -21,6 +21,10 @@ Copyright (C) 2018-2021 by Marijn Haverbeke <marijn@haverbeke.berlin> and others
 ## Indentation markers
 
 `@replit/codemirror-indentation-markers` — Copyright (c) 2022 Replit
+
+## Integrated terminal
+
+`@xterm/xterm` and `@xterm/addon-fit` — Copyright (c) 2017-2024 The xterm.js authors (MIT license)
 
 ## JSONC language support
 

@@ -21,6 +21,9 @@ const MAX_SEARCH_BODY_BYTES = 256 * 1024
 /** 批量替换请求上限：最多包含数千个文件目标。 */
 const MAX_REPLACE_BODY_BYTES = 2 * 1024 * 1024
 
+/** 终端输入请求上限：单次粘贴允许最多 128 KiB JSON 包裹。 */
+const MAX_TERMINAL_INPUT_BODY_BYTES = 128 * 1024
+
 const ACTIONS = new Set([
   'bootstrap',
   'listDirectory',
@@ -37,6 +40,36 @@ const ACTIONS = new Set([
   'revealPath',
   'openExternal',
   'externalEditorInfo',
+  'gitBlameLine',
+  'gitCommitDetail',
+  'gitFileHistoryMeta',
+  'gitFileHistory',
+  'gitFileCommitDiff',
+  'gitFileCommitContent',
+  'gitReset',
+  'gitCreateTag',
+  'gitCreateBranch',
+  'terminalShells',
+  'terminalCreate',
+  'terminalStream',
+  'terminalInput',
+  'terminalResize',
+  'terminalClose',
+])
+
+const GIT_READ_ACTIONS = new Map([
+  ['gitBlameLine', 'blameLine'],
+  ['gitCommitDetail', 'commitDetail'],
+  ['gitFileHistoryMeta', 'fileHistoryMeta'],
+  ['gitFileHistory', 'fileHistory'],
+  ['gitFileCommitDiff', 'fileCommitDiff'],
+  ['gitFileCommitContent', 'fileCommitContent'],
+])
+
+const GIT_WRITE_ACTIONS = new Map([
+  ['gitReset', 'reset'],
+  ['gitCreateTag', 'createTag'],
+  ['gitCreateBranch', 'createBranch'],
 ])
 
 function sendJson(res, status, payload) {
@@ -96,7 +129,15 @@ async function readJsonBody(req, limit) {
  * }} deps 依赖。
  * @returns {(req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse) => Promise<void>} 处理器。
  */
-export function createApiHandler({ service, indexService = null, searchService = null, fileOps = null, apiPath }) {
+export function createApiHandler({
+  service,
+  indexService = null,
+  searchService = null,
+  fileOps = null,
+  gitService = null,
+  terminalService = null,
+  apiPath,
+}) {
   const prefix = apiPath.endsWith('/') ? apiPath : `${apiPath}/`
 
   return async function handle(req, res) {
@@ -135,7 +176,9 @@ export function createApiHandler({ service, indexService = null, searchService =
           ? MAX_REPLACE_BODY_BYTES
           : action === 'searchText'
             ? MAX_SEARCH_BODY_BYTES
-            : MAX_BODY_BYTES
+            : action === 'terminalInput'
+              ? MAX_TERMINAL_INPUT_BODY_BYTES
+              : MAX_BODY_BYTES
       const body = await readJsonBody(req, bodyLimit)
       if (action === 'searchText') {
         if (searchService === null || typeof searchService?.prepare !== 'function' || typeof searchService?.runSearch !== 'function') {
@@ -183,6 +226,83 @@ export function createApiHandler({ service, indexService = null, searchService =
         sendJson(res, 200, { ok: true, value: await fileOps[method](body) })
         return
       }
+      if (action === 'terminalStream') {
+        if (terminalService === null || typeof terminalService?.attachStream !== 'function') {
+          throw new CodekitError('集成终端服务不可用', 'terminal-unavailable', 503)
+        }
+        res.writeHead(200, {
+          'content-type': 'application/x-ndjson; charset=utf-8',
+          'cache-control': 'no-store',
+          'x-content-type-options': 'nosniff',
+          'x-accel-buffering': 'no',
+        })
+        res.flushHeaders?.()
+        let detach = () => {}
+        try {
+          detach = terminalService.attachStream(
+            body,
+            event => {
+              if (!res.writableEnded && !res.destroyed) res.write(`${JSON.stringify(event)}\n`)
+            },
+            () => {
+              if (!res.writableEnded && !res.destroyed) res.end()
+            },
+          )
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          const code = error instanceof CodekitError ? error.code : 'terminal-stream-error'
+          if (!res.writableEnded && !res.destroyed) {
+            res.write(`${JSON.stringify({ type: 'error', code, message })}\n`)
+            res.end()
+          }
+          return
+        }
+        const onClose = () => detach()
+        res.on?.('close', onClose)
+        return
+      }
+      if (action === 'terminalShells' || action === 'terminalCreate'
+        || action === 'terminalInput' || action === 'terminalResize' || action === 'terminalClose') {
+        if (terminalService === null) throw new CodekitError('集成终端服务不可用', 'terminal-unavailable', 503)
+        const method = action === 'terminalShells'
+          ? 'listShells'
+          : action === 'terminalCreate'
+            ? 'createSession'
+            : action === 'terminalInput'
+              ? 'writeInput'
+              : action === 'terminalResize'
+                ? 'resizeSession'
+                : 'closeSession'
+        if (typeof terminalService[method] !== 'function') {
+          throw new CodekitError('集成终端服务不可用', 'terminal-unavailable', 503)
+        }
+        sendJson(res, 200, { ok: true, value: await terminalService[method](body) })
+        return
+      }
+      if (GIT_READ_ACTIONS.has(action)) {
+        if (gitService === null) throw new CodekitError('Git 服务不可用', 'git-unavailable', 503)
+        const method = GIT_READ_ACTIONS.get(action)
+        if (typeof gitService[method] !== 'function') throw new CodekitError('Git 服务不可用', 'git-unavailable', 503)
+        const abort = new AbortController()
+        const onClose = () => {
+          if (!res.writableEnded) abort.abort()
+        }
+        res.on?.('close', onClose)
+        try {
+          const value = await gitService[method](body, { signal: abort.signal })
+          if (!res.writableEnded && !res.destroyed) sendJson(res, 200, { ok: true, value })
+        } finally {
+          res.off?.('close', onClose)
+        }
+        return
+      }
+      if (GIT_WRITE_ACTIONS.has(action)) {
+        if (gitService === null) throw new CodekitError('Git 服务不可用', 'git-unavailable', 503)
+        const method = GIT_WRITE_ACTIONS.get(action)
+        if (typeof gitService[method] !== 'function') throw new CodekitError('Git 服务不可用', 'git-unavailable', 503)
+        sendJson(res, 200, { ok: true, value: await gitService[method](body) })
+        return
+      }
       let value
       if (action === 'bootstrap') value = service.bootstrap()
       else if (action === 'listDirectory') value = await service.listDirectory(body)
@@ -191,6 +311,9 @@ export function createApiHandler({ service, indexService = null, searchService =
         value = await service.saveFile(body)
         if (typeof indexService?.addFile === 'function') {
           void indexService.addFile(body.workspaceId, body.path).catch(() => {})
+        }
+        if (typeof gitService?.invalidateFileCache === 'function') {
+          void gitService.invalidateFileCache(body.workspaceId, body.path)
         }
       } else {
         if (indexService === null || typeof indexService?.getSnapshot !== 'function') {

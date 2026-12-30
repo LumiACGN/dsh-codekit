@@ -2,7 +2,7 @@
  * 编辑区组件：欢迎页、标签栏、面包屑与保存按钮、CodeMirror 宿主、只读/错误降级提示。
  */
 
-import { NON_RETRYABLE_SAVE_ERRORS, errorText, formatBytes, shortcutLabel } from '../utils.js'
+import { NON_RETRYABLE_SAVE_ERRORS, errorText, formatBytes, formatTimestamp, shortcutLabel } from '../utils.js'
 
 export function createEditorComponents(React, { Icons, FileIcon }) {
   const h = React.createElement
@@ -55,14 +55,21 @@ export function createEditorComponents(React, { Icons, FileIcon }) {
     return h('div', { className: 'dck-tabs', role: 'tablist', 'aria-label': t('tabsLabel') },
       state.tabs.map((tab, index) => {
         const active = tab.id === state.activeTabId
-        const dirty = state.files[tab.id]?.dirty === true
+        const isHistory = tab.kind === 'history'
+        const isRevision = tab.kind === 'revision'
+        const dirty = !isHistory && !isRevision && state.files[tab.id]?.dirty === true
+        const title = isHistory
+          ? `${tab.workspaceTitle} › ${tab.path.split('/').join(' › ')} (History)`
+          : isRevision
+            ? `${tab.workspaceTitle} › ${tab.path.split('/').join(' › ')} @ ${tab.commitShort ?? ''}`
+            : `${tab.workspaceTitle} › ${tab.path.split('/').join(' › ')}`
         return h('div', {
           key: tab.id,
           className: `dck-tab${active ? ' dck-tab-active' : ''}`,
           role: 'tab',
           'aria-selected': active,
           tabIndex: active ? 0 : -1,
-          title: `${tab.workspaceTitle} › ${tab.path.split('/').join(' › ')}`,
+          title,
           onClick: event => {
             controller.activateTab(tab.id)
             if (typeof event?.currentTarget?.focus === 'function') event.currentTarget.focus()
@@ -79,7 +86,7 @@ export function createEditorComponents(React, { Icons, FileIcon }) {
           onContextMenu: event => openMenu(event, tab.id),
           onKeyDown: event => handleTabKey(event, index, tab),
         },
-        h(FileIcon, { name: tab.name, size: 15 }),
+        isHistory ? Icons.history(14) : h(FileIcon, { name: tab.name, size: 15 }),
         h('span', { className: 'dck-tab-name' }, tab.name),
         dirty
           ? h('span', {
@@ -106,7 +113,9 @@ export function createEditorComponents(React, { Icons, FileIcon }) {
     )
   }
 
-  function Breadcrumbs({ tab, file, t, controller }) {
+  function Breadcrumbs({ tab, file, t, controller, inlineBlameEnabled = true }) {
+    const isHistory = tab.kind === 'history'
+    const isRevision = tab.kind === 'revision'
     const segments = [tab.workspaceTitle, ...tab.path.split('/')]
     const items = []
     for (let index = 0; index < segments.length; index += 1) {
@@ -122,7 +131,13 @@ export function createEditorComponents(React, { Icons, FileIcon }) {
     }
     let meta = ''
     let canSave = false
-    if (file !== undefined && file !== null) {
+    let canToggleBlame = false
+    if (isRevision) {
+      meta = t('historyRevisionBadge', { short: tab.commitShort ?? '' })
+      if (file?.status === 'text' && Number.isFinite(file.size)) {
+        meta = `${formatBytes(file.size)} · ${meta}`
+      }
+    } else if (!isHistory && file !== undefined && file !== null) {
       if (file.status === 'text') {
         const parts = [formatBytes(file.size)]
         if (file.saving === true) parts.push(t('saving'))
@@ -130,6 +145,7 @@ export function createEditorComponents(React, { Icons, FileIcon }) {
         else if (file.editorError !== null && file.editorError !== undefined) parts.push(t('readOnly'))
         meta = parts.join(' · ')
         canSave = file.editorReady === true
+        canToggleBlame = file.editorReady === true
       } else if (file.status === 'binary' || file.status === 'too-large') {
         meta = `${formatBytes(file.size)} · ${t('readOnly')}`
       } else if (file.status === 'loading') {
@@ -140,6 +156,16 @@ export function createEditorComponents(React, { Icons, FileIcon }) {
     return h('nav', { className: 'dck-crumbs', 'aria-label': t('breadcrumbsLabel') },
       h('div', { className: 'dck-crumbs-list' }, items),
       meta === '' ? null : h('span', { className: 'dck-readonly' }, meta),
+      canToggleBlame
+        ? h('button', {
+          type: 'button',
+          className: `dck-tool dck-blame-toggle${inlineBlameEnabled ? ' dck-on' : ''}`,
+          title: t(inlineBlameEnabled ? 'blameToggleOn' : 'blameToggleOff'),
+          'aria-label': t(inlineBlameEnabled ? 'blameToggleOn' : 'blameToggleOff'),
+          'aria-pressed': inlineBlameEnabled,
+          onClick: () => controller.toggleInlineBlame(),
+        }, Icons.blame(14))
+        : null,
       canSave
         ? h('button', {
           type: 'button',
@@ -153,6 +179,60 @@ export function createEditorComponents(React, { Icons, FileIcon }) {
           ? h('span', { className: 'dck-spinner', 'aria-hidden': true })
           : Icons.save(14))
         : null,
+    )
+  }
+
+  function BlameHoverCard({ hover, controller, t }) {
+    if (hover === null || hover === undefined) return null
+    const viewportW = typeof window !== 'undefined' && Number.isFinite(window.innerWidth) ? window.innerWidth : 1200
+    const viewportH = typeof window !== 'undefined' && Number.isFinite(window.innerHeight) ? window.innerHeight : 800
+    const rect = hover.rect ?? { left: 24, top: 80, bottom: 100 }
+    const left = Math.min(Math.max(8, rect.left), Math.max(8, viewportW - 376))
+    const top = rect.bottom + 180 > viewportH ? Math.max(8, rect.top - 150) : rect.bottom + 6
+    const message = hover.detail?.subject || hover.summary || hover.short
+    const body = typeof hover.detail?.body === 'string' && hover.detail.body.trim() !== ''
+      ? `\n\n${hover.detail.body.trim()}`
+      : ''
+    return h('div', {
+      className: 'dck-blame-card',
+      role: 'dialog',
+      'aria-label': hover.short,
+      style: { left: `${left}px`, top: `${top}px` },
+      onMouseEnter: () => controller.keepBlameHoverOpen(),
+      onMouseLeave: () => controller.scheduleBlameHoverClose(),
+    },
+    h('div', { className: 'dck-blame-card-head' },
+      h('button', {
+        type: 'button',
+        className: 'dck-blame-hash',
+        title: t('blameCopyHash'),
+        onClick: () => { void controller.copyText(hover.hash, t('blameHashCopied')) },
+      }, hover.hash, Icons.copy(11)),
+      h('span', { className: 'dck-blame-meta' },
+        `${hover.author || 'Unknown'} · ${formatTimestamp(hover.authorTime)}`),
+    ),
+    h('div', { className: 'dck-blame-msg' }, `${message}${body}`),
+    h('div', { className: 'dck-blame-actions' },
+      h('button', {
+        type: 'button',
+        className: 'dck-hist-btn',
+        onClick: () => {
+          controller.dismissBlameHover()
+          void controller.openFileHistory(
+            { workspaceId: hover.workspaceId, path: hover.path, name: hover.name },
+            { selectCommit: hover.hash, diffMode: 'commit' },
+          )
+        },
+      }, t('blameViewDiff')),
+      h('button', {
+        type: 'button',
+        className: 'dck-hist-btn',
+        onClick: () => {
+          controller.dismissBlameHover()
+          void controller.openFileHistory({ workspaceId: hover.workspaceId, path: hover.path, name: hover.name })
+        },
+      }, t('blameViewHistory')),
+    ),
     )
   }
 
@@ -269,5 +349,5 @@ export function createEditorComponents(React, { Icons, FileIcon }) {
     })
   }
 
-  return { Welcome, TabBar, Breadcrumbs, FileContent }
+  return { Welcome, TabBar, Breadcrumbs, FileContent, BlameHoverCard }
 }

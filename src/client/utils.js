@@ -10,6 +10,16 @@ export const PREF_SHOW_IGNORED = 'dsh-codekit.show-ignored'
 export const PREF_SIDEBAR = 'dsh-codekit.sidebar-visible'
 export const PREF_RECENT = 'dsh-codekit.recent-files'
 export const PREF_EXTERNAL_EDITOR = 'dsh-codekit.external-editor-pref'
+export const PREF_INLINE_BLAME = 'dsh-codekit.inline-blame'
+export const PREF_TERMINAL_SHELL = 'dsh-codekit.terminal-shell'
+export const PREF_TERMINAL_HEIGHT = 'dsh-codekit.terminal-height'
+
+export const TERMINAL_HEIGHT_MIN = 140
+export const TERMINAL_HEIGHT_MAX = 560
+export const TERMINAL_HEIGHT_DEFAULT = 240
+export const BLAME_DEBOUNCE_MS = 280
+export const BLAME_HOVER_DELAY_MS = 300
+export const BLAME_MAX_FILE_BYTES = 1024 * 1024
 
 export const SIDEBAR_MIN = 220
 export const SIDEBAR_MAX = 560
@@ -143,6 +153,38 @@ export function clampSidebarWidth(value) {
   const numeric = Number(value)
   if (!Number.isFinite(numeric)) return SIDEBAR_DEFAULT
   return Math.min(SIDEBAR_MAX, Math.max(SIDEBAR_MIN, Math.round(numeric)))
+}
+
+export function clampTerminalHeight(value) {
+  const numeric = Number(value)
+  if (!Number.isFinite(numeric)) return TERMINAL_HEIGHT_DEFAULT
+  return Math.min(TERMINAL_HEIGHT_MAX, Math.max(TERMINAL_HEIGHT_MIN, Math.round(numeric)))
+}
+
+export function formatRelativeTime(unixSeconds, locale = 'zh') {
+  const ts = Number(unixSeconds)
+  if (!Number.isFinite(ts) || ts <= 0) return ''
+  const diffSec = Math.max(0, Math.floor(Date.now() / 1000 - ts))
+  const zh = String(locale).toLowerCase().startsWith('zh')
+  if (diffSec < 60) return zh ? '刚刚' : 'just now'
+  const minutes = Math.floor(diffSec / 60)
+  if (minutes < 60) return zh ? `${minutes} 分钟前` : `${minutes}m ago`
+  const hours = Math.floor(minutes / 60)
+  if (hours < 24) return zh ? `${hours} 小时前` : `${hours}h ago`
+  const days = Math.floor(hours / 24)
+  if (days < 30) return zh ? `${days} 天前` : `${days}d ago`
+  const months = Math.floor(days / 30)
+  if (months < 12) return zh ? `${months} 个月前` : `${months}mo ago`
+  const years = Math.floor(days / 365)
+  return zh ? `${years} 年前` : `${years}y ago`
+}
+
+export function formatTimestamp(unixSeconds) {
+  const ts = Number(unixSeconds)
+  if (!Number.isFinite(ts) || ts <= 0) return ''
+  const date = new Date(ts * 1000)
+  const pad = value => String(value).padStart(2, '0')
+  return `${date.getFullYear()}/${pad(date.getMonth() + 1)}/${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
 }
 
 export function nodeKey(workspaceId, relativePath) {

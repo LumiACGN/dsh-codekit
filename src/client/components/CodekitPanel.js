@@ -23,12 +23,16 @@ export function createCodekitPanel(React, primitives, components) {
     TabBar,
     Breadcrumbs,
     FileContent,
+    BlameHoverCard,
+    FileHistoryView,
+    TerminalDrawer,
     SearchPane,
     QuickOpenPalette,
     UnsavedCloseDialog,
     ReplaceConfirmDialog,
     DeleteConfirmDialog,
     EditorSettingsDialog,
+    GitActionDialog,
   } = components
 
   function CodekitPanel(props) {
@@ -129,6 +133,19 @@ export function createCodekitPanel(React, primitives, components) {
       const onKeyDown = event => {
         if (!(event.ctrlKey || event.metaKey) || event.altKey) return
         const key = String(event.key).toLowerCase()
+        if (!event.shiftKey && (event.code === 'Backquote' || key === '`')) {
+          const root = rootRef.current
+          if (root === null || root === undefined || root.isConnected === false) return
+          if (typeof root.getClientRects === 'function' && root.getClientRects().length === 0) return
+          if (stateRef.current.pendingClose !== null || stateRef.current.search.confirmReplaceAll !== null
+            || stateRef.current.pendingDelete !== null || stateRef.current.editorSettings.open === true
+            || stateRef.current.gitAction !== null) return
+          event.preventDefault()
+          setTabMenu(null)
+          controller.closeTreeContextMenu()
+          void controller.toggleTerminal()
+          return
+        }
         if (event.shiftKey) {
           if (key !== 'f' && key !== 'h') return
           const root = rootRef.current
@@ -143,7 +160,8 @@ export function createCodekitPanel(React, primitives, components) {
           controller.closeTreeContextMenu()
           if (quickOpenOpenRef.current) return
           if (stateRef.current.pendingClose !== null || stateRef.current.search.confirmReplaceAll !== null
-            || stateRef.current.pendingDelete !== null || stateRef.current.editorSettings.open === true) return
+            || stateRef.current.pendingDelete !== null || stateRef.current.editorSettings.open === true
+            || stateRef.current.gitAction !== null) return
           if (key === 'f') {
             const inSearchPane = typeof target?.closest === 'function' && target.closest('.dck-search-pane') !== null
             const selected = inSearchPane ? '' : controller.getEditorSelection()
@@ -163,7 +181,8 @@ export function createCodekitPanel(React, primitives, components) {
         if (targetIsEditable && typeof root.contains === 'function' && !root.contains(target)) return
         controller.closeTreeContextMenu()
         if (stateRef.current.pendingClose !== null || stateRef.current.search.confirmReplaceAll !== null
-          || stateRef.current.pendingDelete !== null || stateRef.current.editorSettings.open === true) {
+          || stateRef.current.pendingDelete !== null || stateRef.current.editorSettings.open === true
+          || stateRef.current.gitAction !== null) {
           event.preventDefault()
           return
         }
@@ -295,6 +314,8 @@ export function createCodekitPanel(React, primitives, components) {
       else if (id === 'rename') controller.beginRenameInline(target)
       else if (id === 'delete') void controller.requestDeleteEntry(target)
       else if (id === 'open') void controller.openFile({ workspaceId: menu.workspaceId, path: menu.relativePath, name: menu.name, kind: 'file' })
+      else if (id === 'file-history') void controller.openFileHistory(target)
+      else if (id === 'open-terminal') void controller.openTerminalInWorkspace(menu.workspaceId, menu.relativePath)
       else if (id === 'open-external') void controller.openExternalEditor(target)
       else if (id === 'refresh-workspace') void controller.refreshWorkspaceTree({ workspaceId: menu.workspaceId })
       else if (id === 'collapse-workspace') controller.collapseWorkspaceTree({ workspaceId: menu.workspaceId })
@@ -311,7 +332,9 @@ export function createCodekitPanel(React, primitives, components) {
       }
     }
 
+    const menuTab = tabMenu === null ? null : (state.tabs.find(tab => tab.id === tabMenu.tabId) ?? null)
     const tabMenuItems = tabMenu === null ? [] : [
+      ...((menuTab?.kind ?? 'file') === 'file' ? [{ id: 'file-history', label: t('fileMenuHistory') }, { type: 'separator', id: 'sep-tab-hist' }] : []),
       { id: 'close', label: t('closeTab') },
       { type: 'separator', id: 'sep-tab' },
       { id: 'close-others', label: t('closeOthers'), disabled: state.tabs.length <= 1 },
@@ -321,7 +344,7 @@ export function createCodekitPanel(React, primitives, components) {
     const modalOpen = state.pendingClose !== null
     const replaceConfirmOpen = search.confirmReplaceAll !== null
     const backgroundBlocked = modalOpen || quickOpenOpen || replaceConfirmOpen
-      || state.pendingDelete !== null || state.editorSettings.open === true
+      || state.pendingDelete !== null || state.editorSettings.open === true || state.gitAction !== null
 
     return h('div', { ref: rootRef, className: 'dck-root' },
       h('style', { key: 'style' }, STYLES),
@@ -355,6 +378,18 @@ export function createCodekitPanel(React, primitives, components) {
           h('kbd', { className: 'dck-kbd', title: t('quickHint') }, shortcutLabel()),
         ),
         h('div', { className: 'dck-header-tail' },
+          h('button', {
+            type: 'button',
+            className: `dck-tool${state.terminal.open ? ' dck-on' : ''}`,
+            title: t('terminalToggle'),
+            'aria-label': t('terminalToggle'),
+            'aria-pressed': state.terminal.open,
+            onClick: () => {
+              setTabMenu(null)
+              controller.closeTreeContextMenu()
+              void controller.toggleTerminal()
+            },
+          }, Icons.terminal(15)),
           h('button', {
             type: 'button',
             className: 'dck-tool',
@@ -494,12 +529,15 @@ export function createCodekitPanel(React, primitives, components) {
           : null,
         h('section', { className: 'dck-editor', 'aria-label': t('editorLabel') },
           state.tabs.length > 0 ? h(TabBar, { state, controller, t, openMenu: openTabMenu }) : null,
-          activeTab !== null ? h(Breadcrumbs, { tab: activeTab, file: activeFile, t, controller }) : null,
+          activeTab !== null ? h(Breadcrumbs, { tab: activeTab, file: activeFile, t, controller, inlineBlameEnabled: state.inlineBlameEnabled }) : null,
           activeTab !== null
             ? h('div', { className: 'dck-editor-body' },
-              h(FileContent, { tab: activeTab, file: activeFile, state, controller, t }),
+              activeTab.kind === 'history'
+                ? h(FileHistoryView, { tab: activeTab, history: state.historyTabs[activeTab.id], controller, t })
+                : h(FileContent, { tab: activeTab, file: activeFile, state, controller, t }),
             )
             : h(Welcome, { t }),
+          h(TerminalDrawer, { state, controller, t }),
         ),
       ),
       state.toasts.length > 0
@@ -526,8 +564,10 @@ export function createCodekitPanel(React, primitives, components) {
           anchorPoint: { x: tabMenu.x, y: tabMenu.y },
           onSelect: id => {
             const tabId = tabMenu.tabId
+            const targetTab = state.tabs.find(tab => tab.id === tabId)
             setTabMenu(null)
-            if (id === 'close') controller.closeTab(tabId)
+            if (id === 'file-history' && targetTab !== undefined) void controller.openFileHistory(targetTab)
+            else if (id === 'close') controller.closeTab(tabId)
             else if (id === 'close-others') controller.closeOtherTabs(tabId)
             else if (id === 'close-all') controller.closeAllTabs()
           },
@@ -569,8 +609,14 @@ export function createCodekitPanel(React, primitives, components) {
       state.pendingDelete !== null
         ? h(DeleteConfirmDialog, { pending: state.pendingDelete, controller, t })
         : null,
+      state.blameHover !== null
+        ? h(BlameHoverCard, { hover: state.blameHover, controller, t })
+        : null,
+      state.gitAction !== null
+        ? h(GitActionDialog, { action: state.gitAction, controller, t })
+        : null,
       state.editorSettings.open === true
-        ? h(EditorSettingsDialog, { settings: state.editorSettings, controller, t })
+        ? h(EditorSettingsDialog, { settings: state.editorSettings, terminal: state.terminal, controller, t })
         : null,
       state.pendingClose !== null
         ? h(UnsavedCloseDialog, {

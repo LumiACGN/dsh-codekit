@@ -354,6 +354,41 @@ function createFakeViews() {
   assert.equal(views.at(-1).destroyed, true, '关闭活动标签必须销毁 EditorView')
   assert.equal(manager.getText('t1-renamed'), null, '关闭标签必须释放 EditorState 缓存')
   assert.equal(manager.getStats().openTabs, 3)
+
+  // 只读历史版本标签 + 单行内联 Blame decoration + 光标变化回调
+  const cursorEvents = []
+  const blameManager = runtime.createEditorWorkspace({
+    loadChunk,
+    getLocale: () => 'zh',
+    onCursorLineChange: payload => cursorEvents.push(payload),
+    createView,
+  })
+  const revInfo = await blameManager.openTab({
+    id: 'rev-1',
+    path: 'src/old.js',
+    doc: 'line 1\nline 2\nline 3\n',
+    large: false,
+    readOnly: true,
+  })
+  assert.equal(revInfo.readOnly, true)
+  const revView = blameManager.mount('rev-1', 'host-rev')
+  assert.equal(revView.state.readOnly, true, '只读历史版本应锁定编辑')
+  assert.equal(cursorEvents.length, 0, '只读标签不应触发 Blame 光标查询')
+
+  await blameManager.openTab({ id: 'edit-1', path: 'src/blame.js', doc: 'a\nb\nc\n', large: false })
+  const editView = blameManager.mount('edit-1', 'host-edit')
+  assert.equal(cursorEvents.length, 1)
+  assert.equal(cursorEvents[0].line, 1)
+  assert.equal(cursorEvents[0].lineDirty, false)
+  assert.equal(blameManager.setBlameDecoration('edit-1', { line: 1, text: 'Alice, 1 天前 • init', data: { committed: true, hash: '0123456' } }), true)
+  assert.equal(blameManager.setBlameDecoration('edit-1', { line: 99, text: 'x' }), false, '越界行号应拒绝挂载 Blame')
+  // 移动光标到第 2 行 → inlineBlameField 自动清空，并回调 line: 2
+  editView.dispatch({ selection: { anchor: editView.state.doc.line(2).from } })
+  blameManager.handleUpdate('edit-1', { state: editView.state, selectionSet: true, docChanged: false })
+  assert.equal(cursorEvents.at(-1).line, 2)
+  assert.equal(blameManager.setBlameDecoration('edit-1', null), true)
+  blameManager.dispose()
+
   manager.mount('t2', 'host-5')
   manager.dispose()
   assert.equal(views.at(-1).destroyed, true, '释放管理器必须销毁活动 EditorView')

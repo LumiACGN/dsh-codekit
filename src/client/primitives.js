@@ -197,6 +197,44 @@ export function createPrimitives(React, rawPrimitives = null) {
         }),
       ])
     },
+    history(size = 14) {
+      return svgIcon(size, [
+        h('path', { key: 'a', d: 'M2.6 8a5.4 5.4 0 1 0 1.6-3.85L2.4 5.9' }),
+        h('path', { key: 'b', d: 'M2.4 2.8v3.1h3.1' }),
+        h('path', { key: 'c', d: 'M8 5.2v3l2.2 1.3' }),
+      ])
+    },
+    terminal(size = 14) {
+      return svgIcon(size, [
+        h('rect', { key: 'r', x: 1.6, y: 2.6, width: 12.8, height: 10.8, rx: 2 }),
+        h('path', { key: 'p', d: 'm4.4 6.2 2.4 2-2.4 2' }),
+        h('path', { key: 'u', d: 'M8.2 10.4h3.2' }),
+      ])
+    },
+    blame(size = 14) {
+      return svgIcon(size, [
+        h('circle', { key: 'a', cx: 4.5, cy: 4, r: 1.7 }),
+        h('circle', { key: 'b', cx: 11.5, cy: 6, r: 1.7 }),
+        h('circle', { key: 'c', cx: 4.5, cy: 12, r: 1.7 }),
+        h('path', { key: 'd', d: 'M4.5 5.7v4.6M11.5 7.7c0 2.1-1.4 3.1-5.3 3.8' }),
+      ])
+    },
+    plus(size = 13) {
+      return svgIcon(size, [
+        h('path', { key: 'a', d: 'M8 3.2v9.6M3.2 8h9.6' }),
+      ])
+    },
+    chevronDown(size = 12) {
+      return svgIcon(size, [
+        h('path', { key: 'a', d: 'M3.8 6.2 8 10.4l4.2-4.2' }),
+      ])
+    },
+    clear(size = 13) {
+      return svgIcon(size, [
+        h('circle', { key: 'a', cx: 8, cy: 8, r: 5.8 }),
+        h('path', { key: 'b', d: 'm4.2 11.8 7.6-7.6' }),
+      ])
+    },
   }
 
   function menuIcon(key, fallback) {
@@ -476,6 +514,7 @@ export function createPrimitives(React, rawPrimitives = null) {
       newFile()
       newFolder()
       item('search-folder', t('fileMenuSearchWorkspace'), menuIcon('search', Icons.search(14)))
+      item('open-terminal', t('fileMenuOpenTerminal'), Icons.terminal(14))
       separator('sep-1')
       copyPath()
       reveal()
@@ -486,6 +525,7 @@ export function createPrimitives(React, rawPrimitives = null) {
       newFile()
       newFolder()
       item('search-folder', t('fileMenuSearchFolder'), menuIcon('search', Icons.search(14)))
+      item('open-terminal', t('fileMenuOpenTerminal'), Icons.terminal(14))
       separator('sep-1')
       copyPath()
       copyRelative()
@@ -496,6 +536,7 @@ export function createPrimitives(React, rawPrimitives = null) {
       reveal()
     } else {
       open()
+      item('file-history', t('fileMenuHistory'), Icons.history(14))
       separator('sep-1')
       copyPath()
       copyRelative()

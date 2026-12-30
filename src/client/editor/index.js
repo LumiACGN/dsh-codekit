@@ -9,6 +9,7 @@ import { Compartment, EditorState, StateEffect, StateField } from '@codemirror/s
 import {
   Decoration,
   EditorView,
+  WidgetType,
   drawSelection,
   dropCursor,
   highlightActiveLine,
@@ -52,6 +53,73 @@ export const shared = {
 }
 
 const setSearchMatchHighlights = StateEffect.define()
+const setInlineBlame = StateEffect.define()
+
+class BlameWidget extends WidgetType {
+  constructor(text, line, data, tabId, onHover, onLeave) {
+    super()
+    this.text = text
+    this.line = line
+    this.data = data
+    this.tabId = tabId
+    this.onHover = onHover
+    this.onLeave = onLeave
+  }
+
+  eq(other) {
+    return other instanceof BlameWidget
+      && other.text === this.text
+      && other.line === this.line
+      && other.tabId === this.tabId
+      && other.data?.hash === this.data?.hash
+      && other.data?.committed === this.data?.committed
+  }
+
+  toDOM() {
+    const span = document.createElement('span')
+    span.className = 'dck-blame-ghost'
+    span.setAttribute('role', 'note')
+    span.setAttribute('aria-label', this.text)
+    span.textContent = this.text
+    if (this.data?.committed === true && typeof this.onHover === 'function') {
+      span.classList.add('dck-blame-ghost-hoverable')
+      span.addEventListener('mouseenter', () => {
+        const rect = span.getBoundingClientRect()
+        this.onHover({
+          tabId: this.tabId,
+          line: this.line,
+          data: this.data,
+          rect: { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom, width: rect.width, height: rect.height },
+        })
+      })
+      span.addEventListener('mouseleave', () => {
+        if (typeof this.onLeave === 'function') this.onLeave()
+      })
+    }
+    return span
+  }
+
+  ignoreEvent() {
+    return false
+  }
+}
+
+const inlineBlameField = StateField.define({
+  create: () => Decoration.none,
+  update(value, transaction) {
+    for (const effect of transaction.effects) {
+      if (effect.is(setInlineBlame)) return effect.value
+    }
+    if (transaction.docChanged) return Decoration.none
+    if (transaction.selection) {
+      const prevLine = transaction.startState.doc.lineAt(transaction.startState.selection.main.head).number
+      const nextLine = transaction.state.doc.lineAt(transaction.state.selection.main.head).number
+      if (prevLine !== nextLine) return Decoration.none
+    }
+    return value
+  },
+  provide: field => EditorView.decorations.from(field),
+})
 
 const searchMatchHighlightField = StateField.define({
   create: () => Decoration.none,
@@ -327,6 +395,24 @@ function buildTheme(dark) {
     '.cm-selectionMatch-main': {
       backgroundColor: 'var(--dsw-alias-bg-multi-select, rgba(59,130,246,.24))',
     },
+    '.dck-blame-ghost': {
+      marginLeft: '2.5em',
+      color: 'var(--dck-faint)',
+      opacity: '0.68',
+      fontSize: '11.5px',
+      fontStyle: 'normal',
+      userSelect: 'none',
+      pointerEvents: 'auto',
+      whiteSpace: 'nowrap',
+    },
+    '.dck-blame-ghost-hoverable': {
+      cursor: 'pointer',
+    },
+    '.dck-blame-ghost-hoverable:hover': {
+      opacity: '1',
+      textDecoration: 'underline',
+      textDecorationStyle: 'dotted',
+    },
     '.cm-panels': {
       backgroundColor: 'var(--dck-surface-2)',
       color: 'var(--dck-text)',
@@ -469,6 +555,9 @@ class EditorWorkspace {
     this.loadChunk = options.loadChunk
     this.getLocale = typeof options.getLocale === 'function' ? options.getLocale : () => 'en'
     this.onDirtyChange = typeof options.onDirtyChange === 'function' ? options.onDirtyChange : () => {}
+    this.onCursorLineChange = typeof options.onCursorLineChange === 'function' ? options.onCursorLineChange : () => {}
+    this.onBlameHover = typeof options.onBlameHover === 'function' ? options.onBlameHover : null
+    this.onBlameHoverLeave = typeof options.onBlameHoverLeave === 'function' ? options.onBlameHoverLeave : null
     this.createView = typeof options.createView === 'function' ? options.createView : config => new EditorView(config)
     this.highlightDurationMs = Number.isFinite(options.highlightDurationMs) && options.highlightDurationMs >= 0
       ? options.highlightDurationMs
@@ -496,18 +585,49 @@ class EditorWorkspace {
       languageLabel: tab.languageLabel,
       languageError: tab.languageError,
       large: tab.large,
+      readOnly: tab.readOnly === true,
     }
   }
 
-  createEditorState({ id: _id, path, doc, large, languageSupport, stableKey }) {
+  isLineDirty(tab, lineNumber) {
+    if (!tab.dirty || tab.readOnly === true) return false
+    const state = this.currentState(tab)
+    if (lineNumber < 1 || lineNumber > state.doc.lines) return false
+    if (lineNumber > tab.savedDoc.lines) return true
+    if (state.doc.lines !== tab.savedDoc.lines) {
+      const currentText = state.doc.line(lineNumber).text
+      const savedText = tab.savedDoc.line(lineNumber).text
+      return currentText !== savedText
+    }
+    return state.doc.line(lineNumber).text !== tab.savedDoc.line(lineNumber).text
+  }
+
+  emitCursorLine(tab, force = false) {
+    if (tab.readOnly === true || tab.large === true) return
+    const state = this.currentState(tab)
+    const line = state.doc.lineAt(state.selection.main.head).number
+    const lineDirty = this.isLineDirty(tab, line)
+    if (!force && tab.lastCursorLine === line && tab.lastCursorLineDirty === lineDirty) return
+    tab.lastCursorLine = line
+    tab.lastCursorLineDirty = lineDirty
+    this.onCursorLineChange({
+      id: tab.id,
+      line,
+      lineDirty,
+      docDirty: tab.dirty,
+      readOnly: tab.readOnly === true,
+    })
+  }
+
+  createEditorState({ id: _id, path, doc, large, readOnly = false, languageSupport, stableKey }) {
     const keyBindings = [
       ...defaultKeymap,
       ...historyKeymap,
       ...searchKeymap,
       { key: 'Mod-h', run: openReplacePanel, scope: 'editor search-panel', preventDefault: true },
     ]
-    if (!large) keyBindings.push(...foldKeymap, ...closeBracketsKeymap)
-    keyBindings.push(indentWithTab)
+    if (!large && !readOnly) keyBindings.push(...foldKeymap, ...closeBracketsKeymap)
+    if (!readOnly) keyBindings.push(indentWithTab)
 
     const extensions = [
       lineNumbers(),
@@ -519,6 +639,7 @@ class EditorWorkspace {
       search({ top: true }),
       highlightSelectionMatches(),
       searchMatchHighlightField,
+      inlineBlameField,
       EditorState.tabSize.of(4),
       indentUnit.of('    '),
       this.phrasesCompartment.of(EditorState.phrases.of(this.getPhrases())),
@@ -533,6 +654,9 @@ class EditorWorkspace {
       syntaxHighlighting(highlightStyle),
       keymap.of(keyBindings),
     ]
+    if (readOnly) {
+      extensions.push(EditorState.readOnly.of(true), EditorView.editable.of(false))
+    }
     if (!large) {
       extensions.push(
         indentOnInput(),
@@ -558,7 +682,7 @@ class EditorWorkspace {
     return EditorState.create({ doc, extensions })
   }
 
-  async openTab({ id, path, doc, large = false }) {
+  async openTab({ id, path, doc, large = false, readOnly = false }) {
     const existing = this.tabs.get(id)
     if (existing !== undefined) return this.tabInfo(existing)
     if (typeof doc !== 'string') throw new Error('打开编辑器时缺少文件文本')
@@ -572,7 +696,7 @@ class EditorWorkspace {
       languageError = language.languageError
     }
     const stableKey = `${id}\u0000${this.tabSequence += 1}`
-    const state = this.createEditorState({ id, path, doc, large, languageSupport: support, stableKey })
+    const state = this.createEditorState({ id, path, doc, large, readOnly: Boolean(readOnly), languageSupport: support, stableKey })
     const tab = {
       id,
       stableKey,
@@ -580,6 +704,9 @@ class EditorWorkspace {
       state,
       savedDoc: state.doc,
       dirty: false,
+      readOnly: Boolean(readOnly),
+      lastCursorLine: null,
+      lastCursorLineDirty: false,
       scroll: { left: 0, top: 0 },
       view: null,
       pendingRevealLine: null,
@@ -597,11 +724,16 @@ class EditorWorkspace {
 
   applyTabUpdate(tab, update) {
     tab.state = update.state
-    if (!update.docChanged) return
-    const nextDirty = !tab.state.doc.eq(tab.savedDoc)
-    if (nextDirty === tab.dirty) return
-    tab.dirty = nextDirty
-    this.onDirtyChange(tab.id, nextDirty)
+    if (update.docChanged) {
+      const nextDirty = !tab.state.doc.eq(tab.savedDoc)
+      if (nextDirty !== tab.dirty) {
+        tab.dirty = nextDirty
+        this.onDirtyChange(tab.id, nextDirty)
+      }
+    }
+    if (update.selectionSet || update.docChanged) {
+      this.emitCursorLine(tab, false)
+    }
   }
 
   handleUpdateByStableKey(stableKey, update) {
@@ -649,7 +781,41 @@ class EditorWorkspace {
       }
       tab.pendingRevealLine = null
     }
+    this.emitCursorLine(tab, true)
     return view
+  }
+
+  setBlameDecoration(id, payload) {
+    const tab = this.tabs.get(id)
+    if (tab === undefined) return false
+    const state = this.currentState(tab)
+    let decoration = Decoration.none
+    if (payload !== null && payload !== undefined && typeof payload.text === 'string' && payload.text.length > 0) {
+      const lineNum = Number(payload.line)
+      if (!Number.isInteger(lineNum) || lineNum < 1 || lineNum > state.doc.lines) return false
+      const lineObj = state.doc.line(lineNum)
+      const widget = new BlameWidget(
+        payload.text,
+        lineNum,
+        payload.data ?? null,
+        tab.id,
+        this.onBlameHover,
+        this.onBlameHoverLeave,
+      )
+      decoration = Decoration.set([Decoration.widget({ widget, side: 1 }).range(lineObj.to)])
+    }
+    const effect = setInlineBlame.of(decoration)
+    if (tab.view !== null && tab.view !== undefined) tab.view.dispatch({ effects: effect })
+    else tab.state = tab.state.update({ effects: effect }).state
+    return true
+  }
+
+  clearAllBlameDecorations() {
+    for (const tab of this.tabs.values()) {
+      const effect = setInlineBlame.of(Decoration.none)
+      if (tab.view !== null && tab.view !== undefined) tab.view.dispatch({ effects: effect })
+      else tab.state = tab.state.update({ effects: effect }).state
+    }
   }
 
   unmount(id) {
@@ -723,9 +889,11 @@ class EditorWorkspace {
     if (tab === undefined) return
     tab.savedDoc = snapshot ?? this.currentState(tab).doc
     const nextDirty = !tab.state.doc.eq(tab.savedDoc)
-    if (nextDirty === tab.dirty) return
-    tab.dirty = nextDirty
-    this.onDirtyChange(id, nextDirty)
+    if (nextDirty !== tab.dirty) {
+      tab.dirty = nextDirty
+      this.onDirtyChange(id, nextDirty)
+    }
+    this.emitCursorLine(tab, true)
   }
 
   closeTab(id) {
