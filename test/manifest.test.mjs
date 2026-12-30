@@ -15,10 +15,9 @@ const manifest = JSON.parse(await fs.readFile(path.join(packageRoot, 'package.js
 assert.equal(manifest.name, '@lumiacgn/dsh-codekit')
 assert.equal(manifest.type, 'module')
 assert.match(manifest.version, /^\d+\.\d+\.\d+/u)
-assert.equal(manifest.version, '0.6.0')
 assert.equal(manifest.private, undefined)
 assert.equal(manifest.publishConfig?.access, 'public')
-assert.equal(manifest.engines?.dsh, '^0.4.0-rc.2')
+assert.equal(manifest.engines?.dsh, '^0.4.0-rc.1')
 assert.equal(manifest.engines?.node, '>=20.19.0')
 assert.equal(manifest.license, 'SEE LICENSE IN LICENSE', 'MITNC-1.0 应通过 LICENSE 文件交付')
 

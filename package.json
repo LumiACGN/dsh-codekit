@@ -1,6 +1,6 @@
 {
   "name": "@lumiacgn/dsh-codekit",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Lightweight CodeMirror 6 code browsing and editing for DeepSeek Harness: lazy multi-workspace file explorer, context menu, inline create/rename, trash-safe delete, incremental path index, quick open, streaming search and scoped replace, lazy grammar chunks, and safe saves with zero runtime dependencies.",
   "type": "module",
   "author": "LumiACGN",
@@ -32,7 +32,7 @@
     "file-management"
   ],
   "engines": {
-    "dsh": "^0.4.0-rc.2",
+    "dsh": "^0.4.0-rc.1",
     "node": ">=20.19.0"
   },
   "scripts": {
