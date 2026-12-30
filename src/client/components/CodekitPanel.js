@@ -19,11 +19,13 @@ export function createCodekitPanel(React, primitives, components) {
   const {
     EmptyState,
     TreeNode,
+    TreeInlineRow,
     Welcome,
     TabBar,
     Breadcrumbs,
     FileContent,
     BlameHoverCard,
+    SelectionCapsule,
     FileHistoryView,
     TerminalDrawer,
     SearchPane,
@@ -35,13 +37,10 @@ export function createCodekitPanel(React, primitives, components) {
     GitActionDialog,
   } = components
 
-  function CodekitPanel(props) {
-    const controller = props.codekit
-    const locale = props.codekitLocale
-    const state = React.useSyncExternalStore(controller.subscribe, controller.getState)
+  function ActiveCodekitPanel(props) {
+    const { controller, locale, localeCode, state } = props
     const stateRef = React.useRef(state)
     stateRef.current = state
-    const [, setLocaleTick] = React.useState(0)
     const rootRef = React.useRef(null)
     const quickInputRef = React.useRef(null)
     const searchInputRef = React.useRef(null)
@@ -54,16 +53,16 @@ export function createCodekitPanel(React, primitives, components) {
     const [quickOpenOpen, setQuickOpenOpen] = React.useState(false)
     const quickOpenOpenRef = React.useRef(false)
     quickOpenOpenRef.current = quickOpenOpen
-    const localeCode = localeCodeOf(locale)
 
     React.useEffect(() => {
-      if (locale === undefined || locale === null || typeof locale.subscribe !== 'function') return undefined
-      return locale.subscribe(() => setLocaleTick(value => value + 1))
-    }, [locale])
-
-    React.useEffect(() => {
-      void controller.boot()
-      void controller.prefetchPathIndex()
+      const root = rootRef.current
+      if (root === null || root === undefined || typeof ResizeObserver !== 'function') return undefined
+      const observer = new ResizeObserver(entries => {
+        const width = entries?.[0]?.contentRect?.width
+        if (Number.isFinite(width) && width > 0) controller.setNarrowMode?.(width < 680)
+      })
+      observer.observe(root)
+      return () => observer.disconnect()
     }, [controller])
 
     React.useEffect(() => {
@@ -246,23 +245,47 @@ export function createCodekitPanel(React, primitives, components) {
     }
 
     const isExplorer = state.view === 'explorer'
+    const workspace = state.workspace
+    const rootNode = workspace !== null ? (state.nodes[nodeKey(workspace.id, '')] ?? null) : null
+    const topNodes = rootNode?.children === null || rootNode?.children === undefined
+      ? []
+      : rootNode.children.map(key => state.nodes[key]).filter(Boolean).filter(node => state.showIgnored || !node.ignored)
+    const isCreatingAtRoot = workspace !== null
+      && state.inlineEdit !== null
+      && state.inlineEdit !== undefined
+      && (state.inlineEdit.mode === 'newFile' || state.inlineEdit.mode === 'newFolder')
+      && state.inlineEdit.workspaceId === workspace.id
+      && state.inlineEdit.parentPath === ''
+
     let sidebarContent = null
     if (isExplorer) {
-      const isBootLoading = state.loading && state.workspaces.length === 0
-      const roots = state.workspaces
-        .map(workspace => state.nodes[nodeKey(workspace.id, '')])
-        .filter(Boolean)
-      if (isBootLoading) {
+      if (state.loading && rootNode === null) {
         sidebarContent = h(EmptyState, {
           icon: h('span', { className: 'dck-spinner', style: { width: '16px', height: '16px' }, 'aria-hidden': true }),
-          title: t('loadingWorkspaces'),
+          title: t('loadingFolder'),
         })
-      } else if (roots.length === 0) {
+      } else if (rootNode === null) {
         sidebarContent = h(EmptyState, {
           icon: Icons.explorer(22),
-          title: t('emptyWorkspacesTitle'),
-          hint: t('emptyWorkspacesHint'),
+          title: t('noWorkspaceTitle'),
+          hint: t('noWorkspaceHint'),
           action: h('button', { type: 'button', className: 'dck-btn', onClick: () => { void controller.refresh() } }, t('refresh')),
+        })
+      } else if (rootNode.error !== null) {
+        sidebarContent = h(EmptyState, {
+          icon: Icons.alert(22),
+          title: rootNode.error,
+          action: h('button', { type: 'button', className: 'dck-btn', onClick: () => { void controller.retryNode(rootNode.key) } }, t('retry')),
+        })
+      } else if (rootNode.children === null) {
+        sidebarContent = h(EmptyState, {
+          icon: h('span', { className: 'dck-spinner', style: { width: '16px', height: '16px' }, 'aria-hidden': true }),
+          title: t('loadingFolder'),
+        })
+      } else if (topNodes.length === 0 && !isCreatingAtRoot) {
+        sidebarContent = h(EmptyState, {
+          icon: Icons.explorer(20),
+          title: (rootNode.children?.length ?? 0) > 0 ? t('onlyIgnored') : t('emptyFolder'),
         })
       } else {
         sidebarContent = h('div', {
@@ -270,16 +293,27 @@ export function createCodekitPanel(React, primitives, components) {
           onScroll: () => controller.closeTreeContextMenu(),
         },
         h('div', { className: 'dck-tree-inner' },
-          roots.map(root => h(TreeNode, {
-            key: root.key,
-            node: root,
+          isCreatingAtRoot
+            ? h(TreeInlineRow, {
+              inlineEdit: state.inlineEdit,
+              depth: 0,
+              kind: state.inlineEdit.mode === 'newFolder' ? 'folder' : 'file',
+              controller,
+              t,
+              inputRef: inlineInputRef,
+            })
+            : null,
+          topNodes.map(node => h(TreeNode, {
+            key: node.key,
+            node,
             state,
             controller,
             t,
             activeTab,
-            onTreeContextMenu: (node, event) => {
+            onTreeContextMenu: (targetNode, event) => {
               setTabMenu(null)
-              controller.openTreeContextMenu(node, { x: event.clientX, y: event.clientY })
+              controller.closeEditorContextMenu?.()
+              controller.openTreeContextMenu(targetNode, { x: event.clientX, y: event.clientY })
             },
             inlineInputRef,
           })),
@@ -307,30 +341,43 @@ export function createCodekitPanel(React, primitives, components) {
       }
       if (id === 'new-file') controller.beginCreateInline('file', target)
       else if (id === 'new-folder') controller.beginCreateInline('folder', target)
-      else if (id === 'search-folder') void controller.searchInFolder(target)
+      else if (id === 'add-to-chat') {
+        void controller.addToChat({
+          relativePath: menu.relativePath,
+          kind: menu.kind === 'folder' ? 'folder' : 'file',
+        })
+      } else if (id === 'search-folder') void controller.searchInFolder(target)
       else if (id === 'copy-path') void controller.copyNodePath(target, true)
       else if (id === 'copy-relative') void controller.copyNodePath(target, false)
       else if (id === 'reveal') void controller.revealTreeNode(target)
       else if (id === 'rename') controller.beginRenameInline(target)
       else if (id === 'delete') void controller.requestDeleteEntry(target)
-      else if (id === 'open') void controller.openFile({ workspaceId: menu.workspaceId, path: menu.relativePath, name: menu.name, kind: 'file' })
-      else if (id === 'file-history') void controller.openFileHistory(target)
+      else if (id === 'open') {
+        controller.closeNarrowDrawer?.()
+        void controller.openFile({ workspaceId: menu.workspaceId, path: menu.relativePath, name: menu.name, kind: 'file' })
+      } else if (id === 'file-history') void controller.openFileHistory(target)
       else if (id === 'open-terminal') void controller.openTerminalInWorkspace(menu.workspaceId, menu.relativePath)
       else if (id === 'open-external') void controller.openExternalEditor(target)
-      else if (id === 'refresh-workspace') void controller.refreshWorkspaceTree({ workspaceId: menu.workspaceId })
-      else if (id === 'collapse-workspace') controller.collapseWorkspaceTree({ workspaceId: menu.workspaceId })
     }
 
     const search = state.search
     const searchHasResults = search.groups.length > 0
     let searchAnyExpanded = false
     for (const group of search.groups) {
-      if (search.collapsedWorkspaces[group.workspaceId] === true) continue
       if (group.files.some(file => search.collapsedFiles[file.id] === false)) {
         searchAnyExpanded = true
         break
       }
     }
+
+    const editorMenuItems = state.editorContextMenu === null ? [] : [
+      ...(state.editorContextMenu.hasSelection
+        ? [{ id: 'add-selection', label: t('editorMenuAddSelection'), icon: Icons.addToChat(14) }]
+        : []),
+      { id: 'add-file', label: t('editorMenuAddFile'), icon: Icons.addToChat(14) },
+      { type: 'separator', id: 'sep-ed' },
+      { id: 'file-history', label: t('fileMenuHistory'), icon: Icons.history(14) },
+    ]
 
     const menuTab = tabMenu === null ? null : (state.tabs.find(tab => tab.id === tabMenu.tabId) ?? null)
     const tabMenuItems = tabMenu === null ? [] : [
@@ -346,16 +393,24 @@ export function createCodekitPanel(React, primitives, components) {
     const backgroundBlocked = modalOpen || quickOpenOpen || replaceConfirmOpen
       || state.pendingDelete !== null || state.editorSettings.open === true || state.gitAction !== null
 
-    return h('div', { ref: rootRef, className: 'dck-root' },
+    return h('div', { ref: rootRef, className: `dck-root${state.narrowMode ? ' dck-narrow' : ''}` },
       h('style', { key: 'style' }, STYLES),
       h('header', {
         className: 'dck-header',
         inert: backgroundBlocked ? true : undefined,
         'aria-hidden': backgroundBlocked ? true : undefined,
       },
+        h('button', {
+          type: 'button',
+          className: `dck-tool${state.sidebarVisible ? ' dck-on' : ''}`,
+          title: t('toggleSidebar'),
+          'aria-label': t('toggleSidebar'),
+          'aria-pressed': state.sidebarVisible,
+          onClick: () => controller.toggleSidebar(),
+        }, Icons.sidebarToggle(15)),
         h('div', { className: 'dck-brand' },
-          h('span', { className: 'dck-brand-mark' }, Icons.logo(18)),
-          h('span', { className: 'dck-brand-name' }, t('appName')),
+          h('span', { className: 'dck-brand-mark' }, Icons.logo(16)),
+          h('span', { className: 'dck-brand-name' }, workspace?.title || t('appName')),
         ),
         h('button', {
           type: 'button',
@@ -429,16 +484,50 @@ export function createCodekitPanel(React, primitives, components) {
             },
           }, Icons.search(17)),
         ),
+        state.sidebarVisible && state.narrowMode
+          ? h('div', {
+            className: 'dck-drawer-backdrop',
+            'aria-hidden': true,
+            onClick: () => controller.closeNarrowDrawer(),
+          })
+          : null,
         state.sidebarVisible
           ? h('aside', {
-            className: 'dck-sidebar',
-            style: { width: `${state.sidebarWidth}px` },
+            className: `dck-sidebar${state.narrowMode ? ' dck-sidebar-drawer' : ''}`,
+            style: { width: state.narrowMode ? `${Math.min(state.sidebarWidth, 300)}px` : `${state.sidebarWidth}px` },
             'aria-label': t(isExplorer ? 'explorer' : 'search'),
           },
           h('div', { className: 'dck-sidebar-head' },
             h('div', { className: 'dck-sidebar-title' }, t(isExplorer ? 'explorer' : 'search')),
             isExplorer
               ? h('div', { className: 'dck-sidebar-actions' },
+                workspace !== null
+                  ? h('button', {
+                    type: 'button',
+                    className: 'dck-tool',
+                    title: t('newFileRoot'),
+                    'aria-label': t('newFileRoot'),
+                    onClick: () => { void controller.beginCreateInline('file', { workspaceId: workspace.id, path: '', kind: 'workspace' }) },
+                  }, Icons.newFile(13))
+                  : null,
+                workspace !== null
+                  ? h('button', {
+                    type: 'button',
+                    className: 'dck-tool',
+                    title: t('newFolderRoot'),
+                    'aria-label': t('newFolderRoot'),
+                    onClick: () => { void controller.beginCreateInline('folder', { workspaceId: workspace.id, path: '', kind: 'workspace' }) },
+                  }, Icons.newFolder(13))
+                  : null,
+                workspace !== null
+                  ? h('button', {
+                    type: 'button',
+                    className: 'dck-tool',
+                    title: t('openTerminalRoot'),
+                    'aria-label': t('openTerminalRoot'),
+                    onClick: () => { void controller.openTerminalInWorkspace(workspace.id, '') },
+                  }, Icons.terminal(13))
+                  : null,
                 h('button', {
                   type: 'button',
                   className: 'dck-tool',
@@ -446,14 +535,14 @@ export function createCodekitPanel(React, primitives, components) {
                   'aria-label': t('refreshTree'),
                   disabled: state.loading,
                   onClick: () => { void controller.refresh() },
-                }, h('span', { className: state.loading ? 'dck-spinning' : undefined }, Icons.refresh(14))),
+                }, h('span', { className: state.loading ? 'dck-spinning' : undefined }, Icons.refresh(13))),
                 h('button', {
                   type: 'button',
                   className: 'dck-tool',
                   title: t('collapseAll'),
                   'aria-label': t('collapseAll'),
                   onClick: () => controller.collapseAll(),
-                }, Icons.collapse(14)),
+                }, Icons.collapse(13)),
                 h('button', {
                   type: 'button',
                   className: `dck-tool${state.showIgnored ? ' dck-on' : ''}`,
@@ -461,7 +550,7 @@ export function createCodekitPanel(React, primitives, components) {
                   'aria-label': t(state.showIgnored ? 'hideIgnored' : 'showIgnored'),
                   'aria-pressed': state.showIgnored,
                   onClick: () => controller.setShowIgnored(!state.showIgnored),
-                }, Icons.eye(state.showIgnored, 14)),
+                }, Icons.eye(state.showIgnored, 13)),
               )
               : h('div', { className: 'dck-sidebar-actions' },
                 h('button', {
@@ -500,7 +589,7 @@ export function createCodekitPanel(React, primitives, components) {
             sidebarContent,
           ))
           : null,
-        state.sidebarVisible
+        state.sidebarVisible && !state.narrowMode
           ? h('div', {
             className: 'dck-resizer',
             role: 'separator',
@@ -583,6 +672,28 @@ export function createCodekitPanel(React, primitives, components) {
           onClose: () => controller.closeTreeContextMenu(),
         })
         : null,
+      state.editorContextMenu !== null
+        ? h(PortalMenu, {
+          key: 'editor-context-menu',
+          items: editorMenuItems,
+          anchorPoint: { x: state.editorContextMenu.x, y: state.editorContextMenu.y },
+          onSelect: id => {
+            const em = state.editorContextMenu
+            controller.closeEditorContextMenu()
+            if (id === 'add-selection') {
+              void controller.addToChat({ relativePath: em.relativePath, kind: 'file', fromLine: em.fromLine, toLine: em.toLine })
+            } else if (id === 'add-file') {
+              void controller.addToChat({ relativePath: em.relativePath, kind: 'file' })
+            } else if (id === 'file-history') {
+              void controller.openFileHistory({ workspaceId: em.workspaceId, path: em.relativePath, name: em.name })
+            }
+          },
+          onClose: () => controller.closeEditorContextMenu(),
+        })
+        : null,
+      state.selectionCapsule !== null
+        ? h(SelectionCapsule, { capsule: state.selectionCapsule, controller, t })
+        : null,
       quickOpenOpen
         ? h(QuickOpenPalette, {
           controller,
@@ -629,6 +740,39 @@ export function createCodekitPanel(React, primitives, components) {
         })
         : null,
     )
+  }
+
+  function CodekitPanel(props) {
+    const controller = props.codekit
+    const locale = props.codekitLocale
+    const state = React.useSyncExternalStore(controller.subscribe, controller.getState)
+    const [, setLocaleTick] = React.useState(0)
+    const localeCode = localeCodeOf(locale)
+
+    React.useEffect(() => {
+      if (locale === undefined || locale === null || typeof locale.subscribe !== 'function') return undefined
+      return locale.subscribe(() => setLocaleTick(value => value + 1))
+    }, [locale])
+
+    React.useEffect(() => {
+      void controller.boot()
+    }, [controller])
+
+    // 场景 C：当前对话未绑定可用工作区 → 外层门控直接渲染极简静态空态，不挂载 ActiveCodekitPanel，
+    // 确保零 window/document/ResizeObserver/MutationObserver 监听器残留。
+    if (!state.bound && state.booted && !state.loading) {
+      const t = controller.t
+      return h('div', { className: 'dck-root dck-unbound' },
+        h('style', { key: 'style' }, STYLES),
+        h(EmptyState, {
+          icon: Icons.code(22),
+          title: t('noWorkspaceTitle'),
+          hint: t('noWorkspaceHint'),
+        }),
+      )
+    }
+
+    return h(ActiveCodekitPanel, { controller, locale, localeCode, state })
   }
 
   return { CodekitPanel }

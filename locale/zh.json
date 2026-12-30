@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "代码工作台",
-    "description": "面向 DeepSeek Harness 的极轻量多工作区代码工作台（CodeKit）：懒加载文件树、按需加载 CodeMirror 6 编辑器、Quick Open 快速定位、流式全局搜索与精确替换、右键文件管理及回收站安全删除，零运行时依赖。",
+    "description": "面向 DeepSeek Harness 对话右侧分屏的极轻量单活代码工作台（CodeKit）：当前对话绑定工作区懒加载文件树、按需 CodeMirror 6 编辑器、@相对路径:行号 快速引用到对话、Quick Open、流式搜索替换、内联 Git Blame、文件历史与极简集成终端，零运行时依赖。",
     "detail": "docs/DETAIL.zh.md"
   }
 }

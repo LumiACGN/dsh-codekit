@@ -235,6 +235,18 @@ export function createPrimitives(React, rawPrimitives = null) {
         h('path', { key: 'b', d: 'm4.2 11.8 7.6-7.6' }),
       ])
     },
+    addToChat(size = 14) {
+      return svgIcon(size, [
+        h('path', { key: 'a', d: 'M2.6 3.6h10.8v7.6H6.2l-3.6 2.6z' }),
+        h('path', { key: 'b', d: 'M8 5.4v4M6 7.4h4' }),
+      ])
+    },
+    sidebarToggle(size = 15) {
+      return svgIcon(size, [
+        h('rect', { key: 'a', x: 1.8, y: 2.6, width: 12.4, height: 10.8, rx: 2 }),
+        h('path', { key: 'b', d: 'M5.8 2.6v10.8' }),
+      ])
+    },
   }
 
   function menuIcon(key, fallback) {
@@ -498,6 +510,7 @@ export function createPrimitives(React, rawPrimitives = null) {
     const separator = id => items.push({ type: 'separator', id })
     const item = (id, label, icon, extra = {}) => items.push({ id, label, icon, ...extra })
     const open = () => item('open', t('fileMenuOpen'), menuIcon('open', Icons.code(14)))
+    const addToChat = () => item('add-to-chat', t('fileMenuAddToChat'), Icons.addToChat(14))
     const newFile = () => item('new-file', t('fileMenuNewFile'), menuIcon('newFile', Icons.newFile(14)))
     const newFolder = () => item('new-folder', t('fileMenuNewFolder'), menuIcon('newFolder', Icons.newFolder(14)))
     const copyPath = () => item('copy-path', t('fileMenuCopyPath'), menuIcon('copy', Icons.copy(14)))
@@ -510,20 +523,10 @@ export function createPrimitives(React, rawPrimitives = null) {
       danger: true,
       shortcut: { keys: ['Delete'], aria: 'Delete' },
     })
-    if (menu.kind === 'workspace') {
+    if (menu.kind === 'folder') {
       newFile()
       newFolder()
-      item('search-folder', t('fileMenuSearchWorkspace'), menuIcon('search', Icons.search(14)))
-      item('open-terminal', t('fileMenuOpenTerminal'), Icons.terminal(14))
-      separator('sep-1')
-      copyPath()
-      reveal()
-      separator('sep-2')
-      item('refresh-workspace', t('fileMenuRefreshWorkspace'), menuIcon('refresh', Icons.refresh(14)))
-      item('collapse-workspace', t('fileMenuCollapseWorkspace'), menuIcon('collapse', Icons.collapse(14)))
-    } else if (menu.kind === 'folder') {
-      newFile()
-      newFolder()
+      addToChat()
       item('search-folder', t('fileMenuSearchFolder'), menuIcon('search', Icons.search(14)))
       item('open-terminal', t('fileMenuOpenTerminal'), Icons.terminal(14))
       separator('sep-1')
@@ -536,6 +539,7 @@ export function createPrimitives(React, rawPrimitives = null) {
       reveal()
     } else {
       open()
+      addToChat()
       item('file-history', t('fileMenuHistory'), Icons.history(14))
       separator('sep-1')
       copyPath()

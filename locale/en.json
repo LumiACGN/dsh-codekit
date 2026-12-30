@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Code Workbench",
-    "description": "Lightweight multi-workspace code workbench (CodeKit) for DeepSeek Harness: lazy file explorer, on-demand CodeMirror 6 editor, Quick Open, streaming search and scoped replace, context-menu file management, and trash-safe delete with zero runtime dependencies.",
+    "description": "Ultra-light single-active conversation right split-pane code workbench (CodeKit) for DeepSeek Harness: scoped workspace explorer, on-demand CodeMirror 6 editor, @path:line Add to Chat references, Quick Open, streaming search and replace, inline Git Blame, file history, and minimal terminal with zero runtime dependencies.",
     "detail": "docs/DETAIL.md"
   }
 }

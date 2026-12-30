@@ -178,12 +178,17 @@ const service = createTreeService(ctx)
 const smallLimitService = createTreeService(ctx, { maxFileBytes: 64 })
 const noIgnoredService = createTreeService(ctx, { ignoredDirectories: [] })
 
-const boot = service.bootstrap()
+const boot = await service.bootstrap({ workspaceId: 'ws-a' })
+assert.equal(boot.bound, true)
+assert.equal(boot.workspace.id, 'ws-a')
 assert.equal(boot.maxFileBytes, DEFAULT_MAX_FILE_BYTES)
 assert.equal(boot.largeFileBytes, DEFAULT_LARGE_FILE_BYTES)
-assert.deepEqual(boot.workspaces.map(item => item.id), ['ws-a', 'ws-b', 'ws-fallback'])
 assert.ok(boot.ignoredDirectories.includes('node_modules'))
 assert.ok(!boot.ignoredDirectories.includes('docs'), '默认配置不应该混入 docs')
+
+const unboundBoot = await service.bootstrap({})
+assert.equal(unboundBoot.bound, false)
+assert.equal(unboundBoot.workspace, null)
 
 const rootListing = await service.listDirectory({ workspaceId: 'ws-a' })
 const rootEntries = rootListing.entries
@@ -221,8 +226,8 @@ assert.deepEqual(deepListing.entries.map(entry => entry.name), ['nested.ts'], '�
 const noIgnoredListing = await noIgnoredService.listDirectory({ workspaceId: 'ws-a' })
 assert.equal(noIgnoredListing.entries.find(entry => entry.name === '.git').ignored, false)
 
-await expectError(service.listDirectory({ workspaceId: 'unknown' }), 'workspace-not-found', 404)
-await expectError(service.listDirectory({}), 'workspace-required', 400)
+await expectError(service.listDirectory({ workspaceId: 'unknown' }), 'workspace-not-bound', 404)
+await expectError(service.listDirectory({}), 'workspace-not-bound', 404)
 await expectError(service.listDirectory({ workspaceId: 'ws-a', path: '../outside' }), 'invalid-path', 400)
 await expectError(service.listDirectory({ workspaceId: 'ws-a', path: 'src/../../outside' }), 'invalid-path', 400)
 await expectError(service.listDirectory({ workspaceId: 'ws-a', path: 'src\\deep' }), 'invalid-path', 400)
@@ -456,12 +461,46 @@ async function callApi(method, url, payload) {
 }
 
 {
-  const response = await callApi('POST', '/dsh-codekit/api/bootstrap', {})
+  const response = await callApi('POST', '/dsh-codekit/api/bootstrap', { workspaceId: 'ws-a' })
   assert.equal(response.status, 200)
   assert.equal(response.json.ok, true)
-  assert.equal(response.json.value.workspaces.length, 3)
+  assert.equal(response.json.value.bound, true)
+  assert.equal(response.json.value.workspace.id, 'ws-a')
   assert.match(response.headers['content-type'], /application\/json/)
   assert.equal(response.headers['cache-control'], 'no-store')
+}
+{
+  // 权威 sessionId 解析：无 workspaceRegistry 时也能解析 sessions 中的本地目录；远端 exec-host 必须拒绝。
+  const sessionCtx = {
+    get(name) {
+      if (name === 'sessions') {
+        return {
+          get(id) {
+            if (id === 's-local') return { cwd: workspaceA }
+            if (id === 's-remote') return { cwd: workspaceA, remote: true }
+            if (id === 's-empty') return {}
+            return undefined
+          },
+        }
+      }
+      if (name === 'workingDirectory') {
+        return { host: session => (session.remote ? 'ssh://remote' : null) }
+      }
+      return undefined
+    },
+  }
+  const sessionService = createTreeService(sessionCtx)
+  const localBoot = await sessionService.bootstrap({ sessionId: 's-local' })
+  assert.equal(localBoot.bound, true)
+  assert.equal(localBoot.workspace.path, workspaceA)
+  const remoteBoot = await sessionService.bootstrap({ sessionId: 's-remote', workspaceId: 'ws-a' })
+  assert.equal(remoteBoot.bound, false)
+  assert.equal(remoteBoot.workspace, null)
+  const emptyBoot = await sessionService.bootstrap({ sessionId: 's-empty' })
+  assert.equal(emptyBoot.bound, false)
+  await expectError(sessionService.listDirectory({ sessionId: 's-remote' }), 'workspace-not-bound', 404)
+  await expectError(sessionService.readFile({ sessionId: 's-empty', path: 'hello.txt' }), 'workspace-not-bound', 404)
+  await expectError(sessionService.saveFile({ sessionId: 's-empty', path: 'hello.txt', text: 'x', expectedMtimeMs: 1 }), 'workspace-not-bound', 404)
 }
 {
   const response = await callApi('POST', '/dsh-codekit/api/listDirectory', { workspaceId: 'ws-a', path: 'src' })

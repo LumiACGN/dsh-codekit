@@ -23,7 +23,7 @@ import {
   normalizeRelativePath,
   resolveWorkspaceTarget,
 } from './fs-utils.js'
-import { listRegisteredWorkspaces } from './workspaces.js'
+import { requireScopedWorkspace } from './workspaces.js'
 
 export const BLAME_MAX_FILE_BYTES = 1024 * 1024
 export const DEFAULT_MAX_FILE_BYTES = 2 * 1024 * 1024
@@ -532,13 +532,9 @@ export function createGitService(ctx, options = {}) {
     if (disposed) throw new CodekitError('代码工作台插件已停用', 'git-disposed', 503)
   }
 
-  function requireWorkspace(workspaceId) {
-    if (typeof workspaceId !== 'string' || workspaceId.length === 0) {
-      throw new CodekitError('缺少工作区标识', 'workspace-required', 400)
-    }
-    const workspace = listRegisteredWorkspaces(ctx).find(item => item.id === workspaceId)
-    if (workspace === undefined) throw new CodekitError('工作区不存在或已移除', 'workspace-not-found', 404)
-    return workspace
+  function scopeOf(input) {
+    if (input !== null && typeof input === 'object') return input
+    return { workspaceId: input }
   }
 
   async function withRepoLock(repoRoot, fn) {
@@ -608,9 +604,9 @@ export function createGitService(ctx, options = {}) {
     return value
   }
 
-  async function resolveGitContext(workspaceId, relativePath, optionsArg = {}) {
+  async function resolveGitContext(scope, relativePath, optionsArg = {}) {
     assertActive()
-    const workspace = requireWorkspace(workspaceId)
+    const workspace = await requireScopedWorkspace(ctx, scopeOf(scope))
     let workspaceRootReal
     try {
       workspaceRootReal = await fsImpl.realpath(workspace.path)
@@ -659,10 +655,10 @@ export function createGitService(ctx, options = {}) {
     commitDetailCache.deleteWhere(key => key.startsWith(prefix))
   }
 
-  async function invalidateFileCache(workspaceId, relativePath) {
+  async function invalidateFileCache(scope, relativePath) {
     if (disposed) return
     try {
-      const ctxInfo = await resolveGitContext(workspaceId, relativePath)
+      const ctxInfo = await resolveGitContext(scope, relativePath)
       if (!ctxInfo.isRepo) return
       const prefix = `${pathKey(ctxInfo.repoRootReal, platform)}\u0000${ctxInfo.repoRelativePath}\u0000`
       blameCache.deleteWhere(key => key.startsWith(prefix))
@@ -676,7 +672,7 @@ export function createGitService(ctx, options = {}) {
     if (!Number.isInteger(requestedLine) || requestedLine < 1) {
       throw new CodekitError('行号必须是正整数', 'invalid-line', 400)
     }
-    const context = await resolveGitContext(input.workspaceId, input.path, { signal: callOptions.signal })
+    const context = await resolveGitContext(input, input.path, { signal: callOptions.signal })
     if (!context.resolved.stats.isFile()) {
       return { supported: false, reason: 'not-a-file', line: requestedLine }
     }
@@ -729,7 +725,7 @@ export function createGitService(ctx, options = {}) {
 
   async function commitDetail(input = {}, callOptions = {}) {
     const commit = assertCommitHash(input.commit)
-    const context = await resolveGitContext(input.workspaceId, input.path, { signal: callOptions.signal })
+    const context = await resolveGitContext(input, input.path, { signal: callOptions.signal })
     if (!context.isRepo) throw new CodekitError('该文件不在 Git 仓库内', 'not-git-repo', 400)
     const cacheKey = `${pathKey(context.repoRootReal, platform)}\u0000${commit}`
     const cached = commitDetailCache.get(cacheKey)
@@ -766,7 +762,7 @@ export function createGitService(ctx, options = {}) {
   }
 
   async function fileHistoryMeta(input = {}, callOptions = {}) {
-    const context = await resolveGitContext(input.workspaceId, input.path, { signal: callOptions.signal })
+    const context = await resolveGitContext(input, input.path, { signal: callOptions.signal })
     if (!context.isRepo) {
       return { isRepo: false, repoRoot: null, repoRelativePath: '', currentBranch: '', branches: [], authors: [] }
     }
@@ -818,7 +814,7 @@ export function createGitService(ctx, options = {}) {
   }
 
   async function fileHistory(input = {}, callOptions = {}) {
-    const context = await resolveGitContext(input.workspaceId, input.path, { signal: callOptions.signal })
+    const context = await resolveGitContext(input, input.path, { signal: callOptions.signal })
     if (!context.isRepo) {
       return {
         isRepo: false,
@@ -940,7 +936,7 @@ export function createGitService(ctx, options = {}) {
   async function fileCommitDiff(input = {}, callOptions = {}) {
     const commit = assertCommitHash(input.commit)
     const mode = input.mode === 'worktree' ? 'worktree' : 'commit'
-    const context = await resolveGitContext(input.workspaceId, input.path, { signal: callOptions.signal })
+    const context = await resolveGitContext(input, input.path, { signal: callOptions.signal })
     if (!context.isRepo) throw new CodekitError('该文件不在 Git 仓库内', 'not-git-repo', 400)
     const targetPath = await resolveHistoryFilePath(context, input.filePath)
     const args = mode === 'worktree'
@@ -980,7 +976,7 @@ export function createGitService(ctx, options = {}) {
 
   async function fileCommitContent(input = {}, callOptions = {}) {
     const commit = assertCommitHash(input.commit)
-    const context = await resolveGitContext(input.workspaceId, input.path, { signal: callOptions.signal })
+    const context = await resolveGitContext(input, input.path, { signal: callOptions.signal })
     if (!context.isRepo) throw new CodekitError('该文件不在 Git 仓库内', 'not-git-repo', 400)
     const targetPath = await resolveHistoryFilePath(context, input.filePath)
     const spec = `${commit}:${targetPath}`
@@ -1033,7 +1029,7 @@ export function createGitService(ctx, options = {}) {
     const mode = input.mode === 'soft' ? 'soft' : (input.mode === 'hard' ? 'hard' : null)
     if (mode === null) throw new CodekitError('不支持的 reset 模式', 'invalid-reset-mode', 400)
     const commit = assertCommitHash(input.commit)
-    const context = await resolveGitContext(input.workspaceId, input.path)
+    const context = await resolveGitContext(input, input.path)
     if (!context.isRepo) throw new CodekitError('该文件不在 Git 仓库内', 'not-git-repo', 400)
     return withRepoLock(context.repoRootReal, async () => {
       await git.run(
@@ -1048,7 +1044,7 @@ export function createGitService(ctx, options = {}) {
 
   async function createTag(input = {}) {
     const commit = assertCommitHash(input.commit)
-    const context = await resolveGitContext(input.workspaceId, input.path)
+    const context = await resolveGitContext(input, input.path)
     if (!context.isRepo) throw new CodekitError('该文件不在 Git 仓库内', 'not-git-repo', 400)
     const name = await assertSafeRefName(context.repoRootReal, input.name, 'tag')
     const message = typeof input.message === 'string' ? input.message.trim() : ''
@@ -1064,7 +1060,7 @@ export function createGitService(ctx, options = {}) {
 
   async function createBranch(input = {}) {
     const commit = assertCommitHash(input.commit)
-    const context = await resolveGitContext(input.workspaceId, input.path)
+    const context = await resolveGitContext(input, input.path)
     if (!context.isRepo) throw new CodekitError('该文件不在 Git 仓库内', 'not-git-repo', 400)
     const name = await assertSafeRefName(context.repoRootReal, input.name, 'branch')
     const checkout = input.checkout === true

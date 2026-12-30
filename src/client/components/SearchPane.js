@@ -28,11 +28,8 @@ export function createSearchPane(React, { Icons, FileIcon }) {
 
   function SearchPane({ state, controller, t, searchInputRef, replaceInputRef }) {
     const search = state.search
-    const scopeWorkspace = search.scopeWorkspaceId === null || search.scopeWorkspaceId === undefined
-      ? null
-      : state.workspaces.find(item => item.id === search.scopeWorkspaceId)
     const scopePathSuffix = typeof search.scopePathPrefix === 'string' && search.scopePathPrefix !== ''
-      ? ` / ${search.scopePathPrefix}`
+      ? search.scopePathPrefix
       : ''
     const groups = search.groups
     const hasResults = groups.length > 0
@@ -219,79 +216,69 @@ export function createSearchPane(React, { Icons, FileIcon }) {
 
     const resultRows = []
     for (const group of groups) {
-      const workspaceCollapsed = search.collapsedWorkspaces[group.workspaceId] === true
-      resultRows.push(h('div', { key: group.workspaceId, className: 'dck-search-workspace' },
-        h('button', {
-          type: 'button',
-          className: 'dck-search-workspace-toggle',
-          'aria-expanded': !workspaceCollapsed,
-          onClick: () => controller.toggleSearchWorkspace(group.workspaceId),
-        },
-        h('span', { className: `dck-chev${workspaceCollapsed ? '' : ' dck-chev-open'}`, 'aria-hidden': true }, Icons.chevron(11)),
-        h('span', { className: 'dck-search-workspace-name' }, group.workspaceTitle),
-        h('span', { className: 'dck-search-badge' }, String(group.count)),
-        ),
-        workspaceCollapsed ? null : group.files.map(file => {
-          const fileCollapsed = search.collapsedFiles[file.id] !== false
-          const parentDir = parentPathOf(file.relativePath)
-          return h('div', { key: file.id, className: 'dck-search-file' },
-            h('div', { className: 'dck-search-file-head' },
-              h('button', {
-                type: 'button',
-                className: 'dck-search-file-toggle',
-                'aria-expanded': !fileCollapsed,
-                title: file.relativePath,
-                onClick: () => controller.toggleSearchFile(file.id),
-              },
-              h('span', { className: `dck-chev${fileCollapsed ? '' : ' dck-chev-open'}`, 'aria-hidden': true }, Icons.chevron(11)),
-              h(FileIcon, { name: file.fileName, size: 15 }),
-              h('span', { className: 'dck-search-file-name' }, file.fileName),
-              parentDir !== '' ? h('span', { className: 'dck-search-file-path' }, parentDir) : null,
-              h('span', { className: 'dck-search-badge' }, String(file.count)),
-              ),
-              h('button', {
-                type: 'button',
-                className: 'dck-search-file-action',
-                title: t('searchReplaceFile'),
-                'aria-label': `${t('searchReplaceFileLabel')} ${file.fileName}`,
-                disabled: !canMatchReplace,
-                onClick: () => { void controller.replaceSearchFile(file) },
-              }, Icons.replaceAll(13)),
+      for (const file of group.files) {
+        const fileCollapsed = search.collapsedFiles[file.id] !== false
+        const parentDir = parentPathOf(file.relativePath)
+        resultRows.push(h('div', { key: file.id, className: 'dck-search-file' },
+          h('div', { className: 'dck-search-file-head' },
+            h('button', {
+              type: 'button',
+              className: 'dck-search-file-toggle',
+              'aria-expanded': !fileCollapsed,
+              title: file.relativePath,
+              onClick: () => controller.toggleSearchFile(file.id),
+            },
+            h('span', { className: `dck-chev${fileCollapsed ? '' : ' dck-chev-open'}`, 'aria-hidden': true }, Icons.chevron(11)),
+            h(FileIcon, { name: file.fileName, size: 15 }),
+            h('span', { className: 'dck-search-file-name' }, file.fileName),
+            parentDir !== '' ? h('span', { className: 'dck-search-file-path' }, parentDir) : null,
+            h('span', { className: 'dck-search-badge' }, String(file.count)),
             ),
-            fileCollapsed ? null : h('div', { className: 'dck-search-file-matches' },
-              file.matches.map(match => h('div', { key: match.id, className: 'dck-search-match-row' },
+            h('button', {
+              type: 'button',
+              className: 'dck-search-file-action',
+              title: t('searchReplaceFile'),
+              'aria-label': `${t('searchReplaceFileLabel')} ${file.fileName}`,
+              disabled: !canMatchReplace,
+              onClick: () => { void controller.replaceSearchFile(file) },
+            }, Icons.replaceAll(13)),
+          ),
+          fileCollapsed ? null : h('div', { className: 'dck-search-file-matches' },
+            file.matches.map(match => h('div', { key: match.id, className: 'dck-search-match-row' },
+              h('button', {
+                type: 'button',
+                className: 'dck-search-match',
+                title: `${file.relativePath}:${match.lineNumber}`,
+                onClick: () => {
+                  controller.closeNarrowDrawer?.()
+                  void controller.openSearchMatch(match)
+                },
+              },
+              h('span', { className: 'dck-search-line' }, String(match.lineNumber)),
+              h('span', { className: 'dck-search-snippet' }, renderSearchSnippet(h, match)),
+              ),
+              h('span', { className: 'dck-search-match-actions' },
                 h('button', {
                   type: 'button',
-                  className: 'dck-search-match',
-                  title: `${file.relativePath}:${match.lineNumber}`,
-                  onClick: () => { void controller.openSearchMatch(match) },
-                },
-                h('span', { className: 'dck-search-line' }, String(match.lineNumber)),
-                h('span', { className: 'dck-search-snippet' }, renderSearchSnippet(h, match)),
-                ),
-                h('span', { className: 'dck-search-match-actions' },
-                  h('button', {
-                    type: 'button',
-                    className: 'dck-search-match-action',
-                    title: t('searchIgnoreMatch'),
-                    'aria-label': `${t('searchIgnoreMatch')} ${file.fileName}:${match.lineNumber}:${match.column}`,
-                    disabled: search.replacing === true,
-                    onClick: () => controller.ignoreSearchMatch(match.id),
-                  }, Icons.close(11)),
-                  h('button', {
-                    type: 'button',
-                    className: 'dck-search-match-action',
-                    title: t('searchReplaceMatch'),
-                    'aria-label': `${t('searchReplaceMatch')} ${file.fileName}:${match.lineNumber}:${match.column}`,
-                    disabled: !canMatchReplace,
-                    onClick: () => { void controller.replaceSearchMatch(match) },
-                  }, Icons.replaceAll(13)),
-                ),
-              )),
-            ),
-          )
-        }),
-      ))
+                  className: 'dck-search-match-action',
+                  title: t('searchIgnoreMatch'),
+                  'aria-label': `${t('searchIgnoreMatch')} ${file.fileName}:${match.lineNumber}:${match.column}`,
+                  disabled: search.replacing === true,
+                  onClick: () => controller.ignoreSearchMatch(match.id),
+                }, Icons.close(11)),
+                h('button', {
+                  type: 'button',
+                  className: 'dck-search-match-action',
+                  title: t('searchReplaceMatch'),
+                  'aria-label': `${t('searchReplaceMatch')} ${file.fileName}:${match.lineNumber}:${match.column}`,
+                  disabled: !canMatchReplace,
+                  onClick: () => { void controller.replaceSearchMatch(match) },
+                }, Icons.replaceAll(13)),
+              ),
+            )),
+          ),
+        ))
+      }
     }
 
     const summaryText = searching
@@ -300,13 +287,10 @@ export function createSearchPane(React, { Icons, FileIcon }) {
 
     return h('div', { className: 'dck-search-pane' },
       form,
-      search.scopeWorkspaceId !== null && search.scopeWorkspaceId !== undefined
+      scopePathSuffix !== ''
         ? h('div', { className: 'dck-search-scope', role: 'status' },
           h('span', { className: 'dck-search-scope-label' },
-            t('searchScope', {
-              workspace: scopeWorkspace?.title ?? search.scopeWorkspaceId,
-              path: scopePathSuffix,
-            }),
+            t('searchScope', { path: scopePathSuffix }),
           ),
           h('button', {
             type: 'button',

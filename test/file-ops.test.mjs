@@ -94,7 +94,7 @@ const createdFile = await service.createEntry({ workspaceId: 'ws-a', parentPath:
 assert.equal(createdFile.relativePath, 'src/new.txt')
 assert.equal(createdFile.kind, 'file')
 assert.equal(await fs.readFile(path.join(workspacePath, 'src', 'new.txt'), 'utf8'), '')
-assert.deepEqual(indexCalls.at(-1), ['addFile', 'ws-a', 'src/new.txt'])
+assert.deepEqual(indexCalls.at(-1), ['addFile', { workspaceId: 'ws-a', parentPath: 'src', name: 'new.txt', kind: 'file' }, 'src/new.txt'])
 
 const nested = await service.createEntry({ workspaceId: 'ws-a', parentPath: 'src', name: 'utils/format.ts', kind: 'file' })
 assert.equal(nested.relativePath, 'src/utils/format.ts')
@@ -102,7 +102,7 @@ assert.equal(nested.name, 'format.ts')
 assert.deepEqual(nested.createdDirectories, ['src/utils'])
 assert.equal((await fs.stat(path.join(workspacePath, 'src', 'utils'))).isDirectory(), true)
 assert.equal(await fs.readFile(path.join(workspacePath, 'src', 'utils', 'format.ts'), 'utf8'), '')
-assert.deepEqual(indexCalls.at(-1), ['addFile', 'ws-a', 'src/utils/format.ts'])
+assert.deepEqual(indexCalls.at(-1), ['addFile', { workspaceId: 'ws-a', parentPath: 'src', name: 'utils/format.ts', kind: 'file' }, 'src/utils/format.ts'])
 
 const folder = await service.createEntry({ workspaceId: 'ws-a', parentPath: '', name: 'New Folder 中文', kind: 'folder' })
 assert.equal(folder.relativePath, 'New Folder 中文')
@@ -122,7 +122,7 @@ await assert.rejects(
 )
 await assert.rejects(
   service.createEntry({ workspaceId: 'ws-missing', parentPath: '', name: 'x.txt', kind: 'file' }),
-  error => error.code === 'workspace-not-found',
+  error => error.code === 'workspace-not-bound',
 )
 if (linkedParentReady) {
   await assert.rejects(
@@ -151,13 +151,13 @@ assert.equal(renamedFile.newPath, 'renamed.txt')
 assert.equal(renamedFile.kind, 'file')
 assert.equal(await fs.readFile(path.join(workspacePath, 'renamed.txt'), 'utf8'), 'keep me\n')
 await assert.rejects(fs.stat(path.join(workspacePath, 'rename-me.txt')))
-assert.deepEqual(indexCalls.at(-1), ['renamePath', 'ws-a', 'rename-me.txt', 'renamed.txt'])
+assert.deepEqual(indexCalls.at(-1), ['renamePath', { workspaceId: 'ws-a', relativePath: 'rename-me.txt', newName: 'renamed.txt' }, 'rename-me.txt', 'renamed.txt'])
 
 const renamedFolder = await service.renameEntry({ workspaceId: 'ws-a', relativePath: 'folder', newName: '重命名目录' })
 assert.equal(renamedFolder.newPath, '重命名目录')
 assert.equal(renamedFolder.kind, 'folder')
 assert.equal(await fs.readFile(path.join(workspacePath, '重命名目录', 'nested', 'deep.txt'), 'utf8'), 'deep\n')
-assert.deepEqual(indexCalls.at(-1), ['renamePath', 'ws-a', 'folder', '重命名目录'])
+assert.deepEqual(indexCalls.at(-1), ['renamePath', { workspaceId: 'ws-a', relativePath: 'folder', newName: '重命名目录' }, 'folder', '重命名目录'])
 await assert.rejects(fs.stat(path.join(workspacePath, 'folder')))
 
 await assert.rejects(
@@ -182,7 +182,7 @@ assert.equal(prepFolder.trashSupported, true)
 const deletedFolder = await service.deleteEntry({ workspaceId: 'ws-a', relativePath: '重命名目录' })
 assert.equal(deletedFolder.via, 'trash')
 assert.equal(trashed.length, 1)
-assert.deepEqual(indexCalls.at(-1), ['removePath', 'ws-a', '重命名目录'])
+assert.deepEqual(indexCalls.at(-1), ['removePath', { workspaceId: 'ws-a', relativePath: '重命名目录' }, '重命名目录'])
 await assert.rejects(fs.stat(path.join(workspacePath, '重命名目录')))
 
 const prepFile = await service.prepareDelete({ workspaceId: 'ws-a', relativePath: 'renamed.txt' })
@@ -462,20 +462,44 @@ const api = createApiHandler({
     electronShell: null,
     trashItem: async target => { await fs.rm(target, { recursive: true, force: false }) },
   })
-  await realIndex.refresh()
-  const before = await realIndex.getSnapshot()
+  await realIndex.refresh({ workspaceId: 'ws-a' })
+  const before = await realIndex.getSnapshot({ workspaceId: 'ws-a' })
   await indexedOps.createEntry({ workspaceId: 'ws-a', parentPath: 'src', name: 'indexed-new.txt', kind: 'file' })
-  const afterCreate = await realIndex.getSnapshot()
+  const afterCreate = await realIndex.getSnapshot({ workspaceId: 'ws-a' })
   assert.ok(afterCreate.files.some(entry => entry.workspaceId === 'ws-a' && entry.relativePath === 'src/indexed-new.txt'))
   assert.equal(afterCreate.revision, before.revision + 1)
   await indexedOps.renameEntry({ workspaceId: 'ws-a', relativePath: 'src/indexed-new.txt', newName: 'indexed-renamed.txt' })
-  const afterRename = await realIndex.getSnapshot()
+  const afterRename = await realIndex.getSnapshot({ workspaceId: 'ws-a' })
   assert.equal(afterRename.files.some(entry => entry.relativePath === 'src/indexed-new.txt'), false)
   assert.ok(afterRename.files.some(entry => entry.relativePath === 'src/indexed-renamed.txt'))
   await indexedOps.deleteEntry({ workspaceId: 'ws-a', relativePath: 'src/indexed-renamed.txt' })
-  const afterDelete = await realIndex.getSnapshot()
+  const afterDelete = await realIndex.getSnapshot({ workspaceId: 'ws-a' })
   assert.equal(afterDelete.files.some(entry => entry.relativePath === 'src/indexed-renamed.txt'), false)
   realIndex.dispose()
+}
+
+// sessionId 作用域操作与未绑定拒绝
+{
+  const sessionCtx = {
+    get(name) {
+      if (name === 'sessions') {
+        return { get: id => (id === 's-ok' ? { cwd: workspacePath } : (id === 's-none' ? {} : undefined)) }
+      }
+      return undefined
+    },
+  }
+  const sessionOps = createFileOpsService(sessionCtx, {
+    indexService,
+    electronShell: null,
+    trashItem: async target => { await fs.rm(target, { recursive: true, force: false }) },
+  })
+  const created = await sessionOps.createEntry({ sessionId: 's-ok', parentPath: '', name: 'session-only.txt', kind: 'file' })
+  assert.equal(created.relativePath, 'session-only.txt')
+  await sessionOps.deleteEntry({ sessionId: 's-ok', relativePath: 'session-only.txt' })
+  await assert.rejects(
+    sessionOps.createEntry({ sessionId: 's-none', parentPath: '', name: 'blocked.txt', kind: 'file' }),
+    error => error.code === 'workspace-not-bound',
+  )
 }
 
 console.log('file-ops: 全部断言通过')

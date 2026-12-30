@@ -61,7 +61,6 @@ export function createTreeComponents(React, { Icons, FileIcon }) {
 
   function TreeNode({ node, state, controller, t, activeTab, onTreeContextMenu, inlineInputRef }) {
     const isFile = node.kind === 'file'
-    const isRoot = node.kind === 'workspace'
     const isFolder = !isFile
     const isActive = isFile && activeTab !== null
       && activeTab.workspaceId === node.workspaceId
@@ -70,10 +69,7 @@ export function createTreeComponents(React, { Icons, FileIcon }) {
       ? []
       : node.children.map(key => state.nodes[key]).filter(Boolean)
     const children = rawChildren.filter(child => state.showIgnored || !child.ignored)
-    const workspace = isRoot
-      ? state.workspaces.find(item => item.id === node.workspaceId)
-      : null
-    const rowTitle = isRoot && workspace !== null ? workspace.path : node.path
+    const rowTitle = node.path
     const contextTarget = state.contextMenu !== null
       && state.contextMenu !== undefined
       && state.contextMenu.workspaceId === node.workspaceId
@@ -88,8 +84,8 @@ export function createTreeComponents(React, { Icons, FileIcon }) {
       && (state.inlineEdit.mode === 'newFile' || state.inlineEdit.mode === 'newFolder')
       && state.inlineEdit.workspaceId === node.workspaceId
       && state.inlineEdit.parentPath === node.path
-    const nodeClass = `dck-node${isRoot ? ' dck-node-root' : ' dck-node-nested'}`
-    const guideStyle = isRoot ? undefined : { '--dck-guide-x': `${14 + (node.depth - 1) * 14}px` }
+    const nodeClass = `dck-node${node.depth === 0 ? ' dck-node-top' : ' dck-node-nested'}`
+    const guideStyle = node.depth <= 0 ? undefined : { '--dck-guide-x': `${14 + (node.depth - 1) * 14}px` }
     let subtree = null
     const inlineRow = isCreatingHere
       ? h(TreeInlineRow, {
@@ -137,9 +133,7 @@ export function createTreeComponents(React, { Icons, FileIcon }) {
           })),
         )
       } else if (children.length === 0) {
-        const label = rawChildren.length > 0
-          ? t('onlyIgnored')
-          : (isRoot ? t('emptyWorkspace') : t('emptyFolder'))
+        const label = rawChildren.length > 0 ? t('onlyIgnored') : t('emptyFolder')
         subtree = h('div', {
           className: 'dck-tree-message',
           style: { paddingLeft: `${8 + (node.depth + 1) * 14}px` },
@@ -175,7 +169,7 @@ export function createTreeComponents(React, { Icons, FileIcon }) {
     return h('div', { className: nodeClass, style: guideStyle },
       h('button', {
         type: 'button',
-        className: `dck-row${isRoot ? ' dck-row-root' : ''}${isActive ? ' dck-row-active' : ''}${contextTarget ? ' dck-row-context' : ''}${node.ignored ? ' dck-row-ignored' : ''}`,
+        className: `dck-row${isActive ? ' dck-row-active' : ''}${contextTarget ? ' dck-row-context' : ''}${node.ignored ? ' dck-row-ignored' : ''}`,
         style: { paddingLeft: `${8 + node.depth * 14}px` },
         title: rowTitle,
         'data-dck-workspace': node.workspaceId,
@@ -184,8 +178,12 @@ export function createTreeComponents(React, { Icons, FileIcon }) {
         'aria-expanded': isFolder ? Boolean(node.expanded) : undefined,
         'aria-current': isActive ? 'true' : undefined,
         onClick: () => {
-          if (isFile) void controller.openFile(node)
-          else controller.toggleDirectory(node.key)
+          if (isFile) {
+            controller.closeNarrowDrawer?.()
+            void controller.openFile(node)
+          } else {
+            controller.toggleDirectory(node.key)
+          }
         },
         onContextMenu: event => {
           event.preventDefault()
@@ -204,11 +202,11 @@ export function createTreeComponents(React, { Icons, FileIcon }) {
               clientX: rect?.left ?? 0,
               clientY: rect?.bottom ?? 0,
             })
-          } else if (event.key === 'F2' && !isRoot) {
+          } else if (event.key === 'F2') {
             event.preventDefault()
             event.stopPropagation()
             controller.beginRenameInline(node)
-          } else if (event.key === 'Delete' && !isRoot) {
+          } else if (event.key === 'Delete') {
             event.preventDefault()
             event.stopPropagation()
             void controller.requestDeleteEntry(node)
@@ -220,7 +218,7 @@ export function createTreeComponents(React, { Icons, FileIcon }) {
       ),
       isFile
         ? h(FileIcon, { name: node.name, size: 15 })
-        : h('span', { className: `dck-folder${isRoot ? ' dck-folder-root' : ''}${node.ignored ? ' dck-folder-ignored' : ''}` },
+        : h('span', { className: `dck-folder${node.ignored ? ' dck-folder-ignored' : ''}` },
           Icons.folder(Boolean(node.expanded), 15),
         ),
       h('span', { className: 'dck-name' }, node.name),
@@ -235,5 +233,5 @@ export function createTreeComponents(React, { Icons, FileIcon }) {
     )
   }
 
-  return { EmptyState, TreeNode }
+  return { EmptyState, TreeNode, TreeInlineRow }
 }

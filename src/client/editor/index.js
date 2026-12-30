@@ -558,12 +558,20 @@ class EditorWorkspace {
     this.onCursorLineChange = typeof options.onCursorLineChange === 'function' ? options.onCursorLineChange : () => {}
     this.onBlameHover = typeof options.onBlameHover === 'function' ? options.onBlameHover : null
     this.onBlameHoverLeave = typeof options.onBlameHoverLeave === 'function' ? options.onBlameHoverLeave : null
+    this.onSelectionChange = typeof options.onSelectionChange === 'function' ? options.onSelectionChange : null
+    this.onAddToChatShortcut = typeof options.onAddToChatShortcut === 'function' ? options.onAddToChatShortcut : null
+    this.onTabEvicted = typeof options.onTabEvicted === 'function' ? options.onTabEvicted : null
+    this.maxCleanTabStates = Number.isInteger(options.maxCleanTabStates) && options.maxCleanTabStates >= 1
+      ? options.maxCleanTabStates
+      : 3
     this.createView = typeof options.createView === 'function' ? options.createView : config => new EditorView(config)
     this.highlightDurationMs = Number.isFinite(options.highlightDurationMs) && options.highlightDurationMs >= 0
       ? options.highlightDurationMs
       : 2800
     this.tabs = new Map()
     this.tabsByStableKey = new Map()
+    this.accessOrder = []
+    this.scrollCleanup = null
     this.tabSequence = 0
     this.view = null
     this.activeId = null
@@ -591,6 +599,7 @@ class EditorWorkspace {
 
   isLineDirty(tab, lineNumber) {
     if (!tab.dirty || tab.readOnly === true) return false
+    if (tab.savedDoc === null || tab.savedDoc === undefined) return true
     const state = this.currentState(tab)
     if (lineNumber < 1 || lineNumber > state.doc.lines) return false
     if (lineNumber > tab.savedDoc.lines) return true
@@ -619,12 +628,102 @@ class EditorWorkspace {
     })
   }
 
+  touchTabAccess(id) {
+    const idx = this.accessOrder.indexOf(id)
+    if (idx >= 0) this.accessOrder.splice(idx, 1)
+    this.accessOrder.push(id)
+  }
+
+  evictOverflowCleanTabs() {
+    const cleanUnmounted = this.accessOrder.filter(id => {
+      const tab = this.tabs.get(id)
+      return tab !== undefined && !tab.dirty && (tab.view === null || tab.view === undefined) && id !== this.activeId
+    })
+    while (cleanUnmounted.length > this.maxCleanTabStates) {
+      const victimId = cleanUnmounted.shift()
+      if (victimId === undefined) break
+      const victim = this.tabs.get(victimId)
+      if (victim === undefined) continue
+      const cursor = this.getCursorPosition(victimId)
+      this.closeTab(victimId)
+      this.onTabEvicted?.(victimId, cursor)
+    }
+  }
+
+  computeSelectionRange(state) {
+    const sel = state.selection.main
+    if (sel.empty) return { hasSelection: false, fromLine: state.doc.lineAt(sel.head).number, toLine: state.doc.lineAt(sel.head).number }
+    const fromLine = state.doc.lineAt(sel.from).number
+    const endLineObj = state.doc.lineAt(sel.to)
+    // 整行选中包含末尾换行符时，终点落在下一行第 0 列，收回到上一行以得到准确行号范围。
+    const effectiveTo = sel.to > sel.from && sel.to === endLineObj.from ? sel.to - 1 : sel.to
+    const toLine = Math.max(fromLine, state.doc.lineAt(effectiveTo).number)
+    return { hasSelection: true, fromLine, toLine }
+  }
+
+  emitSelection(tab) {
+    if (this.onSelectionChange === null) return
+    const view = tab.view
+    if (view === null || view === undefined || view.hasFocus === false) {
+      this.onSelectionChange({ id: tab.id, empty: true, rect: null })
+      return
+    }
+    const state = view.state
+    const range = this.computeSelectionRange(state)
+    if (!range.hasSelection) {
+      this.onSelectionChange({ id: tab.id, empty: true, rect: null })
+      return
+    }
+    let rect = null
+    try {
+      const coords = view.coordsAtPos?.(state.selection.main.to) ?? view.coordsAtPos?.(state.selection.main.from)
+      if (coords !== null && coords !== undefined) {
+        rect = { left: coords.left, top: coords.top, right: coords.right, bottom: coords.bottom }
+      }
+    } catch {
+      rect = null
+    }
+    this.onSelectionChange({
+      id: tab.id,
+      empty: false,
+      fromLine: range.fromLine,
+      toLine: range.toLine,
+      rect,
+    })
+  }
+
+  getSelectionLineRange(id) {
+    const tab = this.tabs.get(id)
+    if (tab === undefined) return { hasSelection: false, fromLine: 1, toLine: 1 }
+    return this.computeSelectionRange(this.currentState(tab))
+  }
+
+  getCursorPosition(id) {
+    const tab = this.tabs.get(id)
+    if (tab === undefined) return { line: 1, scrollTop: 0 }
+    const state = this.currentState(tab)
+    const line = state.doc.lineAt(state.selection.main.head).number
+    const scrollTop = tab.view?.scrollDOM?.scrollTop ?? tab.scroll?.top ?? 0
+    return { line, scrollTop: Number.isFinite(scrollTop) && scrollTop >= 0 ? scrollTop : 0 }
+  }
+
   createEditorState({ id: _id, path, doc, large, readOnly = false, languageSupport, stableKey }) {
     const keyBindings = [
       ...defaultKeymap,
       ...historyKeymap,
       ...searchKeymap,
       { key: 'Mod-h', run: openReplacePanel, scope: 'editor search-panel', preventDefault: true },
+      {
+        key: 'Mod-l',
+        run: () => {
+          if (this.onAddToChatShortcut !== null && this.activeId !== null) {
+            this.onAddToChatShortcut(this.activeId)
+            return true
+          }
+          return false
+        },
+        preventDefault: true,
+      },
     ]
     if (!large && !readOnly) keyBindings.push(...foldKeymap, ...closeBracketsKeymap)
     if (!readOnly) keyBindings.push(indentWithTab)
@@ -682,9 +781,12 @@ class EditorWorkspace {
     return EditorState.create({ doc, extensions })
   }
 
-  async openTab({ id, path, doc, large = false, readOnly = false }) {
+  async openTab({ id, path, doc, large = false, readOnly = false, initialDirty = false }) {
     const existing = this.tabs.get(id)
-    if (existing !== undefined) return this.tabInfo(existing)
+    if (existing !== undefined) {
+      this.touchTabAccess(id)
+      return this.tabInfo(existing)
+    }
     if (typeof doc !== 'string') throw new Error('打开编辑器时缺少文件文本')
     let support = null
     let languageLabel = 'Plain text'
@@ -702,8 +804,8 @@ class EditorWorkspace {
       stableKey,
       path,
       state,
-      savedDoc: state.doc,
-      dirty: false,
+      savedDoc: initialDirty === true ? null : state.doc,
+      dirty: Boolean(initialDirty) && !readOnly,
       readOnly: Boolean(readOnly),
       lastCursorLine: null,
       lastCursorLineDirty: false,
@@ -719,13 +821,15 @@ class EditorWorkspace {
     }
     this.tabs.set(id, tab)
     this.tabsByStableKey.set(stableKey, tab)
+    this.touchTabAccess(id)
+    this.evictOverflowCleanTabs()
     return this.tabInfo(tab)
   }
 
   applyTabUpdate(tab, update) {
     tab.state = update.state
     if (update.docChanged) {
-      const nextDirty = !tab.state.doc.eq(tab.savedDoc)
+      const nextDirty = tab.savedDoc === null ? true : !tab.state.doc.eq(tab.savedDoc)
       if (nextDirty !== tab.dirty) {
         tab.dirty = nextDirty
         this.onDirtyChange(tab.id, nextDirty)
@@ -733,6 +837,9 @@ class EditorWorkspace {
     }
     if (update.selectionSet || update.docChanged) {
       this.emitCursorLine(tab, false)
+    }
+    if (update.selectionSet || update.focusChanged || update.docChanged) {
+      this.emitSelection(tab)
     }
   }
 
@@ -760,10 +867,21 @@ class EditorWorkspace {
     tab.view = view
     this.view = view
     this.activeId = id
+    this.touchTabAccess(id)
+    this.evictOverflowCleanTabs()
     const scroller = view.scrollDOM
     if (scroller !== undefined && scroller !== null) {
       scroller.scrollTop = tab.scroll.top
       scroller.scrollLeft = tab.scroll.left
+      if (typeof scroller.addEventListener === 'function') {
+        const onScroll = () => {
+          this.onSelectionChange?.({ id: tab.id, empty: true, rect: null })
+        }
+        scroller.addEventListener('scroll', onScroll, { passive: true })
+        this.scrollCleanup = () => {
+          scroller.removeEventListener?.('scroll', onScroll)
+        }
+      }
       if (typeof requestAnimationFrame === 'function') {
         requestAnimationFrame(() => {
           if (this.view === view && tab.view === view && tab.scroll.top > 0) {
@@ -822,6 +940,11 @@ class EditorWorkspace {
     if (id === null || id === undefined) return
     const tab = this.tabs.get(id)
     if (tab === undefined || tab.view === null || tab.view === undefined) return
+    if (this.scrollCleanup !== null) {
+      this.scrollCleanup()
+      this.scrollCleanup = null
+    }
+    this.onSelectionChange?.({ id, empty: true, rect: null })
     const view = tab.view
     const scroller = view.scrollDOM
     if (scroller !== undefined && scroller !== null) {
@@ -907,6 +1030,8 @@ class EditorWorkspace {
     if (tab.view !== null && tab.view !== undefined) this.unmount(id)
     this.tabs.delete(id)
     this.tabsByStableKey.delete(tab.stableKey)
+    const idx = this.accessOrder.indexOf(id)
+    if (idx >= 0) this.accessOrder.splice(idx, 1)
   }
 
   /**
@@ -1066,6 +1191,10 @@ class EditorWorkspace {
 
   dispose() {
     if (this.view !== null) this.unmount(this.activeId)
+    if (this.scrollCleanup !== null) {
+      this.scrollCleanup()
+      this.scrollCleanup = null
+    }
     for (const tab of this.tabs.values()) {
       if (tab.highlightTimer !== null) clearTimeout(tab.highlightTimer)
       tab.highlightTimer = null
@@ -1073,6 +1202,7 @@ class EditorWorkspace {
     }
     this.tabs.clear()
     this.tabsByStableKey.clear()
+    this.accessOrder = []
     this.languageCache.clear()
   }
 }

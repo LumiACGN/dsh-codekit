@@ -156,8 +156,79 @@ const validHeaders = {
   assert.equal(res.json.ok, true)
 }
 
-// 8. 新增 Git 与终端接口同样强制 CSRF、POST 与 application/json
+// 8. 未绑定会话即使传入 workspaceId / path / cwd 也不能越权访问文件
+{
+  const unboundCtx = {
+    get(name) {
+      if (name === 'sessions') return { get: id => (id === 's-unbound' ? {} : undefined) }
+      if (name === 'workspaceRegistry') {
+        return {
+          list: () => [{ id: 'ws-a', title: 'Alpha', defaultEnvironmentId: 'env-a' }],
+          environments: { mainDirectory: () => fixtureRoot, get() { return undefined } },
+        }
+      }
+      return undefined
+    },
+  }
+  const { createTreeService } = await import('../src/host/tree.js')
+  const { createSearchService } = await import('../src/host/search.js')
+  const unboundTree = createTreeService(unboundCtx)
+  const unboundSearch = createSearchService(unboundCtx, { toolCandidates: [] })
+  const unboundFileOps = createFileOpsService(unboundCtx, { electronShell: null })
+  const unboundHandler = createApiHandler({
+    apiPath: '/dsh-codekit/api',
+    service: unboundTree,
+    fileOps: unboundFileOps,
+    searchService: unboundSearch,
+  })
+  const payload = { sessionId: 's-unbound', workspaceId: 'ws-a', path: 'notes.txt', relativePath: 'notes.txt', cwd: fixtureRoot, parentPath: '', name: 'x.txt', kind: 'file', text: 'pwn', expectedMtimeMs: 1 }
+  for (const action of ['listDirectory', 'readFile', 'saveFile', 'createEntry', 'renameEntry', 'prepareDelete', 'deleteEntry']) {
+    const res = makeRes()
+    await unboundHandler(makeReq({
+      url: `/dsh-codekit/api/${action}`,
+      headers: validHeaders,
+      body: JSON.stringify(payload),
+    }), res)
+    assert.equal(res.status, 404, `未绑定会话 ${action} 必须拒绝`)
+    assert.equal(res.json.error.code, 'workspace-not-bound')
+  }
+  const bootRes = makeRes()
+  await unboundHandler(makeReq({
+    url: '/dsh-codekit/api/bootstrap',
+    headers: validHeaders,
+    body: JSON.stringify({ sessionId: 's-unbound', workspaceId: 'ws-a', cwd: fixtureRoot }),
+  }), bootRes)
+  assert.equal(bootRes.status, 200)
+  assert.equal(bootRes.json.value.bound, false)
+  assert.equal(bootRes.json.value.workspace, null)
+
+  const searchRes = {
+    status: 0,
+    headers: {},
+    body: '',
+    writeHead(status, headers) { this.status = status; this.headers = headers },
+    write(chunk) { this.body += String(chunk); return true },
+    end(chunk) { if (chunk) this.body += String(chunk) },
+    on() { return this },
+    off() { return this },
+  }
+  await unboundHandler(makeReq({
+    url: '/dsh-codekit/api/searchText',
+    headers: validHeaders,
+    body: JSON.stringify({ sessionId: 's-unbound', workspaceId: 'ws-a', query: 'hello' }),
+  }), searchRes)
+  assert.equal(searchRes.status, 200)
+  const searchEvents = searchRes.body.trim().split('\n').map(line => JSON.parse(line))
+  assert.equal(searchEvents.filter(e => e.type === 'match').length, 0)
+  assert.equal(searchEvents.at(-1).type, 'done')
+  assert.equal(searchEvents.at(-1).totalMatches, 0)
+  unboundSearch.dispose()
+}
+
+// 9. 新增 Git 与终端接口同样强制 CSRF、POST 与 application/json
 for (const action of [
+  'refreshPathIndex',
+  'evictPathIndex',
   'gitBlameLine',
   'gitCommitDetail',
   'gitFileHistoryMeta',

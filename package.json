@@ -1,7 +1,7 @@
 {
   "name": "@lumiacgn/dsh-codekit",
-  "version": "0.7.0",
-  "description": "Lightweight CodeMirror 6 code workbench (CodeKit) for DeepSeek Harness: lazy multi-workspace file explorer, context menu, inline create/rename, trash-safe delete, incremental path index, quick open, streaming search and scoped replace, inline Git Blame, file history, minimal integrated terminal, lazy grammar chunks, and safe saves with zero runtime dependencies.",
+  "version": "0.8.0",
+  "description": "Ultra-light single-active conversation right split-pane code workbench (CodeKit) for DeepSeek Harness: scoped workspace file explorer, Add to Chat (@path:line) references, context menu, inline create/rename, trash-safe delete, isolated per-workspace path index, quick open, streaming search and scoped replace, inline Git Blame, file history, minimal integrated terminal, lazy grammar chunks, and safe saves with zero runtime dependencies.",
   "type": "module",
   "author": "LumiACGN",
   "license": "SEE LICENSE IN LICENSE",
@@ -38,7 +38,7 @@
   "scripts": {
     "build": "node scripts/build-client.mjs",
     "pretest": "node scripts/build-client.mjs",
-    "test": "node --check index.js && node --check client.js && node --check src/host/fs-utils.js && node --check src/host/api.js && node --check src/host/tree.js && node --check src/host/path-index.js && node --check src/host/file-ops.js && node --check src/host/search-core.js && node --check src/host/search.js && node --check src/host/git.js && node --check src/host/terminal.js && node test/static-lint.test.mjs && node test/manifest.test.mjs && node test/api-security.test.mjs && node test/host-tree.test.mjs && node test/path-index.test.mjs && node test/file-ops.test.mjs && node test/search.test.mjs && node test/host-git.test.mjs && node test/host-terminal.test.mjs && node test/quickopen.test.mjs && node test/editor-runtime.test.mjs && node test/terminal-runtime.test.mjs && node test/native-primitives.test.mjs && node test/client.test.mjs"
+    "test": "node --check index.js && node --check client.js && node --check src/host/fs-utils.js && node --check src/host/api.js && node --check src/host/workspaces.js && node --check src/host/tree.js && node --check src/host/path-index.js && node --check src/host/file-ops.js && node --check src/host/search-core.js && node --check src/host/search.js && node --check src/host/git.js && node --check src/host/terminal.js && node test/static-lint.test.mjs && node test/manifest.test.mjs && node test/api-security.test.mjs && node test/workspace-lifecycle.test.mjs && node test/chat-reference.test.mjs && node test/host-tree.test.mjs && node test/path-index.test.mjs && node test/file-ops.test.mjs && node test/search.test.mjs && node test/host-git.test.mjs && node test/host-terminal.test.mjs && node test/quickopen.test.mjs && node test/editor-runtime.test.mjs && node test/terminal-runtime.test.mjs && node test/native-primitives.test.mjs && node test/client.test.mjs"
   },
   "exports": {
     ".": "./index.js",
@@ -73,7 +73,9 @@
       "inject": [
         "@deepseek-ai/dsh-client-locale",
         "@deepseek-ai/dsh-client-ui-layout",
-        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-sidebar-right",
+        "@deepseek-ai/dsh-client-ui-session",
+        "@deepseek-ai/dsh-client-ui-conversation",
         "@deepseek-ai/dsh-client-ui-slots"
       ]
     }

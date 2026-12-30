@@ -59,10 +59,10 @@ export function createEditorComponents(React, { Icons, FileIcon }) {
         const isRevision = tab.kind === 'revision'
         const dirty = !isHistory && !isRevision && state.files[tab.id]?.dirty === true
         const title = isHistory
-          ? `${tab.workspaceTitle} › ${tab.path.split('/').join(' › ')} (History)`
+          ? `${tab.path.split('/').join(' › ')} (History)`
           : isRevision
-            ? `${tab.workspaceTitle} › ${tab.path.split('/').join(' › ')} @ ${tab.commitShort ?? ''}`
-            : `${tab.workspaceTitle} › ${tab.path.split('/').join(' › ')}`
+            ? `${tab.path.split('/').join(' › ')} @ ${tab.commitShort ?? ''}`
+            : tab.path.split('/').join(' › ')
         return h('div', {
           key: tab.id,
           className: `dck-tab${active ? ' dck-tab-active' : ''}`,
@@ -116,7 +116,7 @@ export function createEditorComponents(React, { Icons, FileIcon }) {
   function Breadcrumbs({ tab, file, t, controller, inlineBlameEnabled = true }) {
     const isHistory = tab.kind === 'history'
     const isRevision = tab.kind === 'revision'
-    const segments = [tab.workspaceTitle, ...tab.path.split('/')]
+    const segments = tab.path.split('/')
     const items = []
     for (let index = 0; index < segments.length; index += 1) {
       const segment = segments[index]
@@ -251,7 +251,15 @@ export function createEditorComponents(React, { Icons, FileIcon }) {
       }
       return () => { manager.unmount(tab.id) }
     }, [controller, tab.id, file.editorReady])
-    return h('div', { className: 'dck-editor-host', ref: hostRef })
+    return h('div', {
+      className: 'dck-editor-host',
+      ref: hostRef,
+      onContextMenu: event => {
+        event.preventDefault()
+        event.stopPropagation()
+        controller.openEditorContextMenu?.(tab.id, { x: event.clientX, y: event.clientY })
+      },
+    })
   }
 
   function FileContent({ tab, file, state, controller, t }) {
@@ -349,5 +357,29 @@ export function createEditorComponents(React, { Icons, FileIcon }) {
     })
   }
 
-  return { Welcome, TabBar, Breadcrumbs, FileContent, BlameHoverCard }
+  function SelectionCapsule({ capsule, controller, t }) {
+    if (capsule === null || capsule === undefined) return null
+    const viewportW = typeof window !== 'undefined' && Number.isFinite(window.innerWidth) ? window.innerWidth : 1200
+    const viewportH = typeof window !== 'undefined' && Number.isFinite(window.innerHeight) ? window.innerHeight : 800
+    const rect = capsule.rect ?? { left: 80, top: 80, bottom: 100 }
+    const left = Math.min(Math.max(8, rect.left + 6), Math.max(8, viewportW - 180))
+    const top = rect.bottom + 40 > viewportH ? Math.max(8, rect.top - 34) : rect.bottom + 6
+    return h('button', {
+      type: 'button',
+      className: 'dck-selection-capsule',
+      style: { left: `${left}px`, top: `${top}px` },
+      onMouseDown: event => { event.preventDefault(); event.stopPropagation() },
+      onClick: event => {
+        event.stopPropagation()
+        void controller.addToChat({
+          relativePath: capsule.relativePath,
+          kind: 'file',
+          fromLine: capsule.fromLine,
+          toLine: capsule.toLine,
+        })
+      },
+    }, Icons.addToChat(13), h('span', null, t('selectionAddToChat')))
+  }
+
+  return { Welcome, TabBar, Breadcrumbs, FileContent, BlameHoverCard, SelectionCapsule }
 }

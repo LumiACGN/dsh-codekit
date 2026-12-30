@@ -9,6 +9,7 @@
  */
 
 import { spawn } from 'node:child_process'
+import crypto from 'node:crypto'
 import { existsSync } from 'node:fs'
 import fs from 'node:fs/promises'
 import os from 'node:os'
@@ -18,16 +19,16 @@ import { StringDecoder } from 'node:string_decoder'
 import { CodekitError, escapeGlobName } from './fs-utils.js'
 import { globSource } from './search-core.js'
 import { normalizeIgnoredDirectories } from './tree.js'
-import { listRegisteredWorkspaces } from './workspaces.js'
+import { pathKey, resolveSessionWorkspace } from './workspaces.js'
 
 /** 缓存格式版本；结构变化时使旧缓存自然失效。 */
-export const PATH_INDEX_VERSION = 1
+export const PATH_INDEX_VERSION = 2
 
 /** 单工作区默认文件数上限。 */
 export const DEFAULT_MAX_INDEX_FILES_PER_WORKSPACE = 50_000
 
-/** 跨工作区默认总条目上限，避免许多大工作区叠加出无界内存。 */
-export const DEFAULT_MAX_INDEX_FILES_TOTAL = 200_000
+/** 单工作区索引默认总上限（与单工作区上限一致）。 */
+export const DEFAULT_MAX_INDEX_FILES_TOTAL = 50_000
 
 /** 读取工具输出时的保护上限，避免异常工具配置耗尽内存。 */
 const MAX_TOOL_OUTPUT_BYTES = 32 * 1024 * 1024
@@ -39,7 +40,7 @@ const MAX_TOOL_OUTPUT_BYTES = 32 * 1024 * 1024
  * @param {string[]} [argv] 进程参数；宿主进程会以位置参数携带 profile 目录。
  * @returns {string} JSON 缓存路径。
  */
-export function defaultCachePath(env = process.env, home = os.homedir(), argv = process.argv) {
+export function defaultCacheDir(env = process.env, home = os.homedir(), argv = process.argv) {
   const dshHome = env.DSH_HOME || path.join(home, '.dsh')
   let profileDir = env.DSH_PROFILE_DIR
   if (!profileDir && Array.isArray(argv)) {
@@ -50,7 +51,20 @@ export function defaultCachePath(env = process.env, home = os.homedir(), argv = 
     profileDir = path.join(dshHome, 'profiles', env.DSH_PROFILE)
   }
   const cacheRoot = profileDir ? path.join(profileDir, 'cache') : path.join(dshHome, 'cache')
-  return path.join(cacheRoot, 'dsh-codekit', 'path-index.v1.json')
+  return path.join(cacheRoot, 'dsh-codekit')
+}
+
+export function defaultCachePath(env = process.env, home = os.homedir(), argv = process.argv) {
+  return path.join(defaultCacheDir(env, home, argv), 'path-index.v2.json')
+}
+
+export function workspaceCachePath(baseCachePath, workspacePath) {
+  if (typeof baseCachePath !== 'string' || baseCachePath.length === 0) return null
+  const hash = crypto.createHash('sha256').update(pathKey(workspacePath)).digest('hex').slice(0, 16)
+  if (baseCachePath.endsWith('.json')) {
+    return `${baseCachePath.slice(0, -5)}.${hash}.json`
+  }
+  return path.join(baseCachePath, `path-index.v2.${hash}.json`)
 }
 
 /**
@@ -290,7 +304,7 @@ export function createPathIndexService(ctx, options = {}) {
   const maxTotalFiles = Number.isSafeInteger(options.maxTotalFiles) && options.maxTotalFiles > 0
     ? options.maxTotalFiles
     : DEFAULT_MAX_INDEX_FILES_TOTAL
-  const cachePath = options.cachePath === undefined ? defaultCachePath(options.env ?? process.env) : options.cachePath
+  const baseCachePath = options.cachePath === undefined ? defaultCachePath(options.env ?? process.env) : options.cachePath
   const toolCandidates = Array.isArray(options.toolCandidates)
     ? options.toolCandidates
     : discoverFileTools({ env: options.env ?? process.env })
@@ -299,6 +313,9 @@ export function createPathIndexService(ctx, options = {}) {
     : 0
 
   let disposed = false
+  let activeWorkspace = null
+  let activeWorkspaceKey = null
+  let activeCachePath = null
   let cacheLoaded = false
   let cacheLoadPromise = null
   let rebuildPromise = null
@@ -309,40 +326,100 @@ export function createPathIndexService(ctx, options = {}) {
   let lastCacheError = null
   let persistChain = Promise.resolve()
   let persistSequence = 0
-  let state = {
-    revision: 0,
-    generatedAt: null,
-    files: [],
-    workspaceStats: [],
+  let state = emptyState()
+
+  function emptyState() {
+    return {
+      revision: 0,
+      generatedAt: null,
+      files: [],
+      workspaceStats: [],
+    }
   }
 
   function ensureNotDisposed() {
     if (disposed) throw new CodekitError('代码工作台插件已停用', 'index-disposed', 503)
   }
 
-  /** 校验磁盘缓存并只保留四字段记录。 */
+  function abortInFlight() {
+    if (abortController !== null) {
+      abortController.abort()
+      abortController = null
+    }
+    if (activeChild !== null) {
+      try { activeChild.kill() } catch { /* 忽略已退出子进程。 */ }
+      activeChild = null
+    }
+    rebuildPromise = null
+  }
+
+  /** 主动逐出内存中当前工作区的路径索引，并中止任何后台扫描子进程。 */
+  function evict() {
+    abortInFlight()
+    activeWorkspace = null
+    activeWorkspaceKey = null
+    activeCachePath = null
+    cacheLoaded = false
+    cacheLoadPromise = null
+    buildAttempted = false
+    lastBuildError = null
+    lastCacheError = null
+    state = emptyState()
+  }
+
+  function selectWorkspace(workspace) {
+    if (workspace === null) {
+      evict()
+      return false
+    }
+    const nextKey = pathKey(workspace.path)
+    if (activeWorkspaceKey === nextKey) {
+      activeWorkspace = workspace
+      return false
+    }
+    // 切换工作区：立即终止旧工作区扫描、清空内存索引，并切换到目标工作区独立缓存文件。
+    abortInFlight()
+    activeWorkspace = workspace
+    activeWorkspaceKey = nextKey
+    activeCachePath = workspaceCachePath(baseCachePath, workspace.path)
+    cacheLoaded = false
+    cacheLoadPromise = null
+    buildAttempted = false
+    lastBuildError = null
+    lastCacheError = null
+    state = emptyState()
+    return true
+  }
+
+  /** 校验磁盘缓存并只保留当前工作区的四字段记录。 */
   function sanitizeCache(raw) {
     if (raw === null || typeof raw !== 'object' || raw.version !== PATH_INDEX_VERSION) return null
+    if (activeWorkspaceKey !== null && typeof raw.workspaceKey === 'string' && raw.workspaceKey !== activeWorkspaceKey) {
+      return null
+    }
     const files = []
     const seen = new Set()
+    const targetWorkspaceId = activeWorkspace?.id ?? ''
     if (Array.isArray(raw.files)) {
       for (const item of raw.files) {
         if (item === null || typeof item !== 'object') continue
-        if (typeof item.workspaceId !== 'string' || typeof item.relativePath !== 'string') continue
+        if (typeof item.relativePath !== 'string') continue
+        const wsId = targetWorkspaceId || (typeof item.workspaceId === 'string' ? item.workspaceId : '')
+        if (wsId === '') continue
         const relativePath = normalizeIndexPath(item.relativePath)
         if (relativePath === null || item.relativePath !== relativePath) continue
-        const key = `${item.workspaceId}\u0000${relativePath}`
+        const key = `${wsId}\u0000${relativePath}`
         if (seen.has(key)) continue
         seen.add(key)
-        files.push(makeIndexEntry(item.workspaceId, relativePath))
+        files.push(makeIndexEntry(wsId, relativePath))
       }
     }
     const workspaceStats = []
     if (Array.isArray(raw.workspaceStats)) {
       for (const stat of raw.workspaceStats) {
-        if (stat === null || typeof stat !== 'object' || typeof stat.workspaceId !== 'string') continue
+        if (stat === null || typeof stat !== 'object') continue
         workspaceStats.push({
-          workspaceId: stat.workspaceId,
+          workspaceId: targetWorkspaceId || String(stat.workspaceId ?? ''),
           count: Number.isFinite(stat.count) ? stat.count : 0,
           truncated: stat.truncated === true,
           generator: typeof stat.generator === 'string' ? stat.generator : 'unknown',
@@ -350,7 +427,7 @@ export function createPathIndexService(ctx, options = {}) {
       }
     }
     files.sort(compareEntries)
-    if (files.length > maxTotalFiles) files.length = maxTotalFiles
+    if (files.length > maxFilesPerWorkspace) files.length = maxFilesPerWorkspace
     return {
       revision: Number.isSafeInteger(raw.revision) && raw.revision >= 0 ? raw.revision : 0,
       generatedAt: Number.isFinite(raw.generatedAt) ? raw.generatedAt : null,
@@ -362,6 +439,7 @@ export function createPathIndexService(ctx, options = {}) {
   function serializeState() {
     return JSON.stringify({
       version: PATH_INDEX_VERSION,
+      workspaceKey: activeWorkspaceKey,
       revision: state.revision,
       generatedAt: state.generatedAt,
       files: state.files,
@@ -375,18 +453,20 @@ export function createPathIndexService(ctx, options = {}) {
   }
 
   function persistCache() {
-    if (typeof cachePath !== 'string' || cachePath.length === 0) return Promise.resolve()
+    const targetPath = activeCachePath
+    if (typeof targetPath !== 'string' || targetPath.length === 0) return Promise.resolve()
     const payload = serializeState()
+    const expectedKey = activeWorkspaceKey
     const sequence = persistSequence + 1
     persistSequence = sequence
     persistChain = persistChain.catch(() => {}).then(async () => {
-      if (disposed || sequence !== persistSequence) return
-      const directory = path.dirname(cachePath)
-      const temp = `${cachePath}.${process.pid}.${sequence}.tmp`
+      if (disposed || sequence !== persistSequence || activeWorkspaceKey !== expectedKey) return
+      const directory = path.dirname(targetPath)
+      const temp = `${targetPath}.${process.pid}.${sequence}.tmp`
       try {
         await fsImpl.mkdir(directory, { recursive: true })
         await fsImpl.writeFile(temp, payload, 'utf8')
-        await fsImpl.rename(temp, cachePath)
+        await fsImpl.rename(temp, targetPath)
         lastCacheError = null
       } catch (error) {
         lastCacheError = error instanceof Error ? error.message : String(error)
@@ -399,31 +479,58 @@ export function createPathIndexService(ctx, options = {}) {
   function loadCache() {
     if (cacheLoaded) return Promise.resolve()
     if (cacheLoadPromise !== null) return cacheLoadPromise
+    const targetPath = activeCachePath
+    const expectedKey = activeWorkspaceKey
     cacheLoadPromise = (async () => {
-      if (typeof cachePath !== 'string' || cachePath.length === 0) {
+      if (typeof targetPath !== 'string' || targetPath.length === 0) {
         cacheLoaded = true
         return
       }
       try {
         if (cacheReadDelayMs > 0) await new Promise(resolve => setTimeout(resolve, cacheReadDelayMs))
-        const text = await fsImpl.readFile(cachePath, 'utf8')
+        const text = await fsImpl.readFile(targetPath, 'utf8')
+        if (disposed || activeWorkspaceKey !== expectedKey) return
         const loaded = sanitizeCache(JSON.parse(text))
         if (loaded !== null) state = loaded
       } catch (error) {
-        if (error?.code !== 'ENOENT') {
+        if (error?.code !== 'ENOENT' && activeWorkspaceKey === expectedKey) {
           lastCacheError = error instanceof Error ? error.message : String(error)
         }
       } finally {
-        cacheLoaded = true
-        cacheLoadPromise = null
+        if (activeWorkspaceKey === expectedKey) {
+          cacheLoaded = true
+          cacheLoadPromise = null
+        }
       }
     })()
     return cacheLoadPromise
   }
 
   function makeSnapshot(includeFiles = true, unchanged = false) {
+    if (activeWorkspace === null) {
+      return {
+        bound: false,
+        workspaceId: null,
+        revision: 0,
+        generatedAt: null,
+        building: false,
+        files: [],
+        filesOmitted: true,
+        stats: {
+          total: 0,
+          maxFilesPerWorkspace,
+          maxTotalFiles,
+          truncatedWorkspaces: [],
+          workspaceErrors: [],
+        },
+        error: null,
+        cacheError: null,
+      }
+    }
     const omit = !includeFiles || unchanged
     const snapshot = {
+      bound: true,
+      workspaceId: activeWorkspace.id,
       revision: state.revision,
       generatedAt: state.generatedAt,
       building: rebuildPromise !== null,
@@ -633,71 +740,48 @@ export function createPathIndexService(ctx, options = {}) {
     }
   }
 
-  async function buildIndex(signal) {
-    const workspaces = listRegisteredWorkspaces(ctx)
-    const previousByWorkspace = new Map()
-    for (const entry of state.files) {
-      let bucket = previousByWorkspace.get(entry.workspaceId)
-      if (bucket === undefined) {
-        bucket = []
-        previousByWorkspace.set(entry.workspaceId, bucket)
-      }
-      bucket.push(entry)
-    }
-    const files = []
-    const workspaceStats = []
-    for (const workspace of workspaces) {
-      if (signal.aborted) throw abortError(signal)
-      const remaining = maxTotalFiles - files.length
-      if (remaining <= 0) {
-        workspaceStats.push({
-          workspaceId: workspace.id,
-          count: 0,
-          truncated: true,
-          generator: 'total-limit',
-        })
-        continue
-      }
-      const limit = Math.min(maxFilesPerWorkspace, remaining)
-      const result = await scanWorkspace(workspace, signal, limit)
-      if (signal.aborted) throw abortError(signal)
-      if (result.error !== undefined) {
-        const preservedAll = previousByWorkspace.get(workspace.id) ?? []
-        const preserved = preservedAll.slice(0, Math.max(0, maxTotalFiles - files.length))
-        files.push(...preserved)
-        workspaceStats.push({
+  async function buildIndex(workspace, signal) {
+    if (workspace === null) return { files: [], workspaceStats: [] }
+    const limit = Math.min(maxFilesPerWorkspace, maxTotalFiles)
+    const result = await scanWorkspace(workspace, signal, limit)
+    if (signal.aborted) throw abortError(signal)
+    if (result.error !== undefined) {
+      const preserved = state.files.filter(entry => entry.workspaceId === workspace.id).slice(0, limit)
+      return {
+        files: preserved,
+        workspaceStats: [{
           workspaceId: workspace.id,
           count: preserved.length,
-          truncated: preserved.length < preservedAll.length,
+          truncated: false,
           generator: 'preserved',
           error: result.error instanceof Error ? result.error.message : String(result.error),
-        })
-      } else {
-        files.push(...result.entries)
-        workspaceStats.push({
-          workspaceId: workspace.id,
-          count: result.entries.length,
-          truncated: result.truncated === true,
-          generator: result.generator,
-        })
+        }],
       }
-      // 让出事件循环，避免多工作区大量字符串排序期间阻塞 HTTP。
-      await new Promise(resolve => setImmediate(resolve))
     }
-    files.sort(compareEntries)
-    return { files, workspaceStats }
+    return {
+      files: result.entries,
+      workspaceStats: [{
+        workspaceId: workspace.id,
+        count: result.entries.length,
+        truncated: result.truncated === true,
+        generator: result.generator,
+      }],
+    }
   }
 
   function queueRebuild() {
     if (rebuildPromise !== null) return rebuildPromise
+    if (activeWorkspace === null) return Promise.resolve(makeSnapshot(false))
     ensureNotDisposed()
+    const targetWorkspace = activeWorkspace
+    const targetKey = activeWorkspaceKey
     const controller = new AbortController()
     abortController = controller
     const promise = (async () => {
       try {
         lastBuildError = null
-        const built = await buildIndex(controller.signal)
-        if (disposed || controller.signal.aborted) return makeSnapshot()
+        const built = await buildIndex(targetWorkspace, controller.signal)
+        if (disposed || controller.signal.aborted || activeWorkspaceKey !== targetKey) return makeSnapshot()
         state = {
           revision: state.revision + 1,
           generatedAt: Date.now(),
@@ -706,7 +790,7 @@ export function createPathIndexService(ctx, options = {}) {
         }
         await persistCache()
       } catch (error) {
-        if (!disposed && error?.name !== 'AbortError') {
+        if (!disposed && error?.name !== 'AbortError' && activeWorkspaceKey === targetKey) {
           lastBuildError = error instanceof Error ? error.message : String(error)
         }
       }
@@ -722,27 +806,38 @@ export function createPathIndexService(ctx, options = {}) {
   }
 
   /**
-   * 读取缓存并返回当前快照；首次调用会静默启动后台重建。
+   * 读取当前对话绑定工作区的缓存并返回快照；首次调用会静默启动后台重建。
+   * 切换到新工作区时会立即中止旧扫描、逐出旧内存索引。
    * @returns {Promise<object>} 索引快照。
    */
   async function getSnapshot(options = {}) {
     ensureNotDisposed()
+    const workspace = await resolveSessionWorkspace(ctx, options)
+    ensureNotDisposed()
+    selectWorkspace(workspace)
+    if (workspace === null) return makeSnapshot(false)
     await loadCache()
     ensureNotDisposed()
     if (!buildAttempted) {
       buildAttempted = true
       queueRebuild().catch(() => {})
     }
-    const unchanged = Number.isSafeInteger(options?.sinceRevision) && options.sinceRevision === state.revision
+    const unchanged = Number.isSafeInteger(options?.sinceRevision)
+      && options.sinceRevision === state.revision
+      && (typeof options?.workspaceId !== 'string' || options.workspaceId === workspace.id)
     return makeSnapshot(options?.includeFiles !== false, unchanged)
   }
 
   /**
-   * 手动刷新：等待当前重建或启动新重建，完成后返回新快照。
+   * 手动刷新当前工作区索引：等待当前重建或启动新重建，完成后返回新快照。
    * @returns {Promise<object>} 索引快照。
    */
-  async function refresh() {
+  async function refresh(options = {}) {
     ensureNotDisposed()
+    const workspace = await resolveSessionWorkspace(ctx, options)
+    ensureNotDisposed()
+    selectWorkspace(workspace)
+    if (workspace === null) return makeSnapshot(false)
     await loadCache()
     ensureNotDisposed()
     buildAttempted = true
@@ -755,22 +850,32 @@ export function createPathIndexService(ctx, options = {}) {
     if (rebuildPromise !== null) await rebuildPromise.catch(() => {})
   }
 
-  async function addFile(workspaceId, relativePath) {
+  async function resolveMutationWorkspace(scopeOrId) {
+    const scope = scopeOrId !== null && typeof scopeOrId === 'object'
+      ? scopeOrId
+      : { workspaceId: scopeOrId }
+    const workspace = await resolveSessionWorkspace(ctx, scope)
+    if (workspace === null) return null
+    if (activeWorkspaceKey === null || pathKey(workspace.path) !== activeWorkspaceKey) return null
+    return workspace
+  }
+
+  async function addFile(scopeOrId, relativePath) {
     ensureNotDisposed()
+    const workspace = await resolveMutationWorkspace(scopeOrId)
+    if (workspace === null) return false
     await loadCache()
     await settleRebuild()
     ensureNotDisposed()
-    if (typeof workspaceId !== 'string' || workspaceId.length === 0) throw new CodekitError('缺少工作区标识', 'workspace-required', 400)
+    if (activeWorkspace === null || activeWorkspace.id !== workspace.id) return false
     const normalized = normalizeIndexPath(relativePath)
     if (normalized === null) throw new CodekitError('路径不是有效的工作区相对路径', 'invalid-path', 400)
-    const key = `${workspaceId}\u0000${normalized}`
+    const key = `${workspace.id}\u0000${normalized}`
     const already = state.files.some(entry => `${entry.workspaceId}\u0000${entry.relativePath}` === key)
     if (!already) {
-      if (!listRegisteredWorkspaces(ctx).some(workspace => workspace.id === workspaceId)) return false
       if (hasIgnoredSegment(normalized, ignoredKeys)) return false
-      const workspaceCount = state.files.filter(entry => entry.workspaceId === workspaceId).length
-      if (workspaceCount >= maxFilesPerWorkspace || state.files.length >= maxTotalFiles) return false
-      const entry = makeIndexEntry(workspaceId, normalized)
+      if (state.files.length >= maxFilesPerWorkspace || state.files.length >= maxTotalFiles) return false
+      const entry = makeIndexEntry(workspace.id, normalized)
       let low = 0
       let high = state.files.length
       while (low < high) {
@@ -788,14 +893,17 @@ export function createPathIndexService(ctx, options = {}) {
     return true
   }
 
-  async function removeFile(workspaceId, relativePath) {
+  async function removeFile(scopeOrId, relativePath) {
     ensureNotDisposed()
+    const workspace = await resolveMutationWorkspace(scopeOrId)
+    if (workspace === null) return false
     await loadCache()
     await settleRebuild()
     ensureNotDisposed()
+    if (activeWorkspace === null || activeWorkspace.id !== workspace.id) return false
     const normalized = normalizeIndexPath(relativePath)
-    if (normalized === null || typeof workspaceId !== 'string') return false
-    const next = state.files.filter(entry => !(entry.workspaceId === workspaceId && entry.relativePath === normalized))
+    if (normalized === null) return false
+    const next = state.files.filter(entry => !(entry.workspaceId === workspace.id && entry.relativePath === normalized))
     if (next.length === state.files.length) return false
     state.files = next
     state.revision += 1
@@ -804,31 +912,32 @@ export function createPathIndexService(ctx, options = {}) {
     return true
   }
 
-  async function renameFile(workspaceId, oldPath, newPath) {
+  async function renameFile(scopeOrId, oldPath, newPath) {
     ensureNotDisposed()
+    const workspace = await resolveMutationWorkspace(scopeOrId)
+    if (workspace === null) return false
     await loadCache()
     await settleRebuild()
     ensureNotDisposed()
+    if (activeWorkspace === null || activeWorkspace.id !== workspace.id) return false
     const oldNormalized = normalizeIndexPath(oldPath)
     const newNormalized = normalizeIndexPath(newPath)
-    if (typeof workspaceId !== 'string' || oldNormalized === null || newNormalized === null) {
+    if (oldNormalized === null || newNormalized === null) {
       throw new CodekitError('路径不是有效的工作区相对路径', 'invalid-path', 400)
     }
-    const oldKey = `${workspaceId}\u0000${oldNormalized}`
+    const oldKey = `${workspace.id}\u0000${oldNormalized}`
     const found = state.files.some(entry => `${entry.workspaceId}\u0000${entry.relativePath}` === oldKey)
     if (!found) return false
     if (oldNormalized === newNormalized) return true
-    if (!listRegisteredWorkspaces(ctx).some(workspace => workspace.id === workspaceId)) return false
     if (hasIgnoredSegment(newNormalized, ignoredKeys)) return false
     const next = state.files.filter(entry => `${entry.workspaceId}\u0000${entry.relativePath}` !== oldKey)
-    const newKey = `${workspaceId}\u0000${newNormalized}`
+    const newKey = `${workspace.id}\u0000${newNormalized}`
     for (let index = next.length - 1; index >= 0; index -= 1) {
       if (`${next[index].workspaceId}\u0000${next[index].relativePath}` === newKey) next.splice(index, 1)
     }
     if (!next.some(entry => `${entry.workspaceId}\u0000${entry.relativePath}` === newKey)) {
-      const workspaceCount = next.filter(entry => entry.workspaceId === workspaceId).length
-      if (workspaceCount >= maxFilesPerWorkspace || next.length >= maxTotalFiles) return false
-      next.push(makeIndexEntry(workspaceId, newNormalized))
+      if (next.length >= maxFilesPerWorkspace || next.length >= maxTotalFiles) return false
+      next.push(makeIndexEntry(workspace.id, newNormalized))
     }
     next.sort(compareEntries)
     state.files = next
@@ -838,21 +947,18 @@ export function createPathIndexService(ctx, options = {}) {
     return true
   }
 
-  /**
-   * 删除文件或目录对应的全部索引条目（目录按路径前缀匹配）。
-   * @param {string} workspaceId 工作区 id。
-   * @param {string} relativePath 工作区相对路径（文件或目录）。
-   * @returns {Promise<boolean>} 是否移除了条目。
-   */
-  async function removePath(workspaceId, relativePath) {
+  async function removePath(scopeOrId, relativePath) {
     ensureNotDisposed()
+    const workspace = await resolveMutationWorkspace(scopeOrId)
+    if (workspace === null) return false
     await loadCache()
     await settleRebuild()
     ensureNotDisposed()
+    if (activeWorkspace === null || activeWorkspace.id !== workspace.id) return false
     const normalized = normalizeIndexPath(relativePath)
-    if (typeof workspaceId !== 'string' || normalized === null) return false
+    if (normalized === null) return false
     const prefix = `${normalized}/`
-    const next = state.files.filter(entry => !(entry.workspaceId === workspaceId
+    const next = state.files.filter(entry => !(entry.workspaceId === workspace.id
       && (entry.relativePath === normalized || entry.relativePath.startsWith(prefix))))
     if (next.length === state.files.length) return false
     state.files = next
@@ -862,31 +968,25 @@ export function createPathIndexService(ctx, options = {}) {
     return true
   }
 
-  /**
-   * 重命名文件或目录：文件更新单条，目录按相对路径前缀迁移全部条目。
-   * 迁移后落入忽略目录的条目会自动从索引移除；仍受全局上限约束。
-   * @param {string} workspaceId 工作区 id。
-   * @param {string} oldPath 旧工作区相对路径。
-   * @param {string} newPath 新工作区相对路径。
-   * @returns {Promise<boolean>} 是否有条目发生变化。
-   */
-  async function renamePath(workspaceId, oldPath, newPath) {
+  async function renamePath(scopeOrId, oldPath, newPath) {
     ensureNotDisposed()
+    const workspace = await resolveMutationWorkspace(scopeOrId)
+    if (workspace === null) return false
     await loadCache()
     await settleRebuild()
     ensureNotDisposed()
+    if (activeWorkspace === null || activeWorkspace.id !== workspace.id) return false
     const oldNormalized = normalizeIndexPath(oldPath)
     const newNormalized = normalizeIndexPath(newPath)
-    if (typeof workspaceId !== 'string' || oldNormalized === null || newNormalized === null) {
+    if (oldNormalized === null || newNormalized === null) {
       throw new CodekitError('路径不是有效的工作区相对路径', 'invalid-path', 400)
     }
     if (oldNormalized === newNormalized) return true
-    if (!listRegisteredWorkspaces(ctx).some(workspace => workspace.id === workspaceId)) return false
     if (hasIgnoredSegment(newNormalized, ignoredKeys)) {
-      return removePath(workspaceId, oldNormalized)
+      return removePath(scopeOrId, oldNormalized)
     }
     const oldPrefix = `${oldNormalized}/`
-    const targets = state.files.filter(entry => entry.workspaceId === workspaceId
+    const targets = state.files.filter(entry => entry.workspaceId === workspace.id
       && (entry.relativePath === oldNormalized || entry.relativePath.startsWith(oldPrefix)))
     if (targets.length === 0) return false
     const targetKeys = new Set(targets.map(entry => `${entry.workspaceId}\u0000${entry.relativePath}`))
@@ -899,10 +999,10 @@ export function createPathIndexService(ctx, options = {}) {
         changed = true
         continue
       }
-      const newKey = `${workspaceId}\u0000${renamed}`
+      const newKey = `${workspace.id}\u0000${renamed}`
       const duplicate = next.findIndex(item => `${item.workspaceId}\u0000${item.relativePath}` === newKey)
       if (duplicate >= 0) next.splice(duplicate, 1)
-      next.push(makeIndexEntry(workspaceId, renamed))
+      next.push(makeIndexEntry(workspace.id, renamed))
       changed = true
     }
     if (!changed) return false
@@ -920,25 +1020,20 @@ export function createPathIndexService(ctx, options = {}) {
   function dispose() {
     if (disposed) return
     disposed = true
-    if (abortController !== null) abortController.abort()
-    if (activeChild !== null) {
-      try { activeChild.kill() } catch { /* 忽略已退出子进程。 */ }
-    }
-    activeChild = null
-    state.files = []
-    state.workspaceStats = []
+    evict()
   }
 
   return {
     getSnapshot,
     refresh,
+    evict,
     addFile,
     removeFile,
     renameFile,
     removePath,
     renamePath,
     dispose,
-    cachePath,
+    get cachePath() { return activeCachePath ?? baseCachePath },
     maxFilesPerWorkspace,
   }
 }

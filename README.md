@@ -5,14 +5,22 @@
 [![license: MITNC-1.0](https://img.shields.io/badge/license-MITNC--1.0-red.svg)](LICENSE)
 [![DSH](https://img.shields.io/badge/DSH-%5E0.4.0--rc.1-4c8dff.svg)](https://github.com/deepseek-ai/deepseek-harness)
 
-面向 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的极轻量多工作区代码工作台插件：懒加载文件树、按需加载 CodeMirror 6 编辑器、内联 Git Blame、单文件 Git 提交历史、极简底部集成终端、Quick Open 快速定位、流式全局搜索与精确替换，以及右键文件管理闭环。
+面向 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 对话右侧分屏的极轻量单活代码工作台插件：收敛为当前对话绑定工作区、全局单活低内存生命周期、Cursor 风格 `@相对路径:行号` 快速引用到对话、懒加载文件树、按需加载 CodeMirror 6 编辑器、内联 Git Blame、单文件 Git 提交历史、极简底部集成终端、Quick Open 快速定位、流式全局搜索与精确替换。
 
-> 零运行时第三方依赖，不引入 Electron、Monaco 或常驻 `fs.watch`。启动时仅加载不足 7 KiB 的入口壳，主面板、编辑器内核、终端运行时、Quick Open、搜索函数与 16 个语言分片均按需懒加载。
+> 零运行时第三方依赖，不引入 Electron、Monaco 或常驻 `fs.watch`。启动时仅加载不足 8 KiB 的入口壳，主面板、编辑器内核、终端运行时、Quick Open、搜索函数与 16 个语言分片均按需懒加载。
 
 ## 核心能力
 
-- **多工作区资源管理器**：按需逐层读取全部已登记 DSH 工作区，支持忽略重目录切换、自然排序、横向滚动防深层挤压、缩进参考线与工作区分组分隔。
-- **右键菜单与文件管理**：工作区根 / 文件夹 / 文件差异化菜单（工作区根禁止重命名和删除），优先复用 DSH 原生 `Menu` / `Modal` / `FileTypeIcon` 与图标，异常时平滑降级到与 `@lumiacgn/dsh-source-control` 一致的本地浮层。
+- **对话右侧分屏 & 单工作区收敛**：彻底移除左侧全局导航入口，注册为对话右侧分屏工具（与「工作区文件」「新建终端」同级）；文件树、Quick Open 路径索引（独立缓存 `path-index.v2.<hash>.json`）和全局搜索严格收敛到当前对话绑定的唯一本地工作区。
+- **全局单活低内存生命周期**：通过 `SingleActiveCoordinator` 防范 Keep-Alive 多实例常驻，确保同一时刻仅当前可见前台对话持有运行权：
+  - 同工作区切对话：零重建、零请求，仅更新 `activeChatId`。
+  - 切换工作区：保存轻量元数据快照（LRU 上限 5 个）与未保存脏草稿，立即中止旧扫描/搜索/Blame，销毁旧 `EditorView`/路径索引/终端。
+  - 无工作区对话：释放重资源后直接渲染静态空态（零编辑器、零文件树、零全局 `window`/`document` 监听器）。
+  - 收起分屏 / 切到其他工具：立即中止在途后台任务，空闲 5 秒后休眠释放 `EditorView`（保留脏草稿与同工作区终端）。
+  - 单工作区内仅维护 1 个 `EditorView`，干净后台标签状态按 LRU 上限 3 自动逐出（脏标签绝不逐出）。
+- **快速引用到对话（Add to Chat）**：选中代码后浮现 `引用到对话 (Ctrl+L)` 胶囊按钮（取消选区/滚动/失焦立即销毁），同时支持编辑器聚焦时的 `Ctrl+L` 与编辑器/文件树右键菜单；统一注入 `@path/to/file.php:12-38`（含空格路径行号置于引号外：`@"dir name/file.php":12-38`），无损追加到当前对话输入框并聚焦，绝不自动发送。
+- **资源管理器与窄屏自适应**：顶层直接展示当前工作区目录，内部侧栏支持折叠；分屏宽度 `< 680px` 时切换为覆盖抽屉（打开文件后自动收起）；支持忽略重目录切换、自然排序与横向滚动。
+- **右键菜单与文件管理**：文件夹 / 文件差异化菜单（含「引用到对话」），优先复用 DSH 原生 `Menu` / `Modal` / `FileTypeIcon` 与图标，异常时平滑降级到与 `@lumiacgn/dsh-source-control` 一致的本地浮层。
   - 内联新建文件（支持 `utils/format.ts` 多级路径）与文件夹，实时校验非法字符、Windows 保留名与冲突。
   - 内联重命名，递归迁移已打开标签路径、标题、面包屑和语言高亮，保留未保存草稿、撤销历史、选区和滚动位置；同步 MRU、路径索引与搜索范围。
   - 删除前弹窗展示非空文件夹条目数、受影响标签数、未保存修改数与保存中守卫；优先走 Electron `shell.trashItem` 移入回收站，无回收站时需显式确认永久删除。
@@ -56,6 +64,7 @@ npm test
 
 | 快捷键 | 作用 |
 | --- | --- |
+| `Ctrl+L` / `Cmd+L` | 在编辑器聚焦时将选中行范围（或当前文件）以 `@path:line` 引用到对话输入框 |
 | `Ctrl+P` / `Cmd+P` | 打开 Quick Open 快速定位（支持 `文件名:行号` 与 `:行号`） |
 | `Ctrl+S` / `Cmd+S` | 保存当前文件 |
 | `Ctrl+Shift+F` / `Cmd+Shift+F` | 聚焦全局搜索（自动带入编辑器选中文本） |
@@ -117,7 +126,8 @@ npm test
 
 ## 轻量化与安全边界
 
-- **分层按需加载**：启动壳 `client.js`（< 7 KiB）→ 主面板 `client.panel.js` → 编辑器运行时 `client.editor.js`（已剔除未使用的 `@codemirror/lint`）→ 终端运行时 `client.terminal.js`（DOM 渲染、无 WebGL）→ `client.quickopen.js` / `client.search.js` → 各语言解析分片。
+- **分层按需加载**：启动壳 `client.js`（< 8 KiB）→ 主面板 `client.panel.js` → 编辑器运行时 `client.editor.js`（已剔除未使用的 `@codemirror/lint`）→ 终端运行时 `client.terminal.js`（DOM 渲染、无 WebGL）→ `client.quickopen.js` / `client.search.js` → 各语言解析分片。
+- **会话权威隔离**：宿主按 `sessionId` 权威解析当前对话工作区，拒绝远端 `exec-host` 与未绑定会话通过 HTTP body 伪造 `workspaceId`/`cwd`。
 - **CSRF 与请求校验**：本地接口 `/dsh-codekit/api/*` 强制校验 `POST`、`Content-Type: application/json`、`Sec-Fetch-Site` 与自定义校验头 `X-DSH-Codekit: 1`，超大请求体立即断开连接并返回 `413`。
 - **路径与符号链接隔离**：文件树、读写、创建、重命名、删除、范围搜索与替换统一经 `src/host/fs-utils.js` 校验工作区真实根目录边界并拒绝符号链接链路逃逸。
 - **外部编辑器白名单**：HTTP 接口不再接受任意可执行文件路径或路径探测请求，仅允许预设枚举（`auto` / `vscode` / `cursor` / `vscode-insiders` / `configured` / `system`）；自定义路径只能写入宿主侧 `cordis.patch.yml`。
@@ -128,22 +138,24 @@ npm test
 
 ```text
 index.js                    宿主端入口
-client.js                   浏览器端极轻启动壳（< 7 KiB）
+client.js                   浏览器端极轻启动壳（< 8 KiB，右侧分屏与单活协调）
 client.*.js                 esbuild 生成的按需分片产物
 src/host/
   fs-utils.js               共享错误类、二进制集合、边界校验、符号链接拦截、安全读写
   api.js                    POST + CSRF 防护 HTTP/NDJSON 路由层
-  workspaces.js             DSH workspaceRegistry 解析
+  workspaces.js             DSH 会话工作区权威解析（rejects remote exec-host）
   tree.js                   懒加载目录、安全读写与 BOM 保留
   file-ops.js               创建、重命名、回收站/永久删除、reveal 与白名单外部编辑器
-  path-index.js             四字段轻量路径索引、缓存与 sinceRevision 增量快照
+  path-index.js             单工作区四字段轻量路径索引与隔离缓存（path-index.v2.<hash>.json）
   search-core.js            前后端共用纯函数（匹配、片段裁剪、精确替换、ReDoS 折叠）
   search.js                 rg --json 流式搜索与 Node 降级、原子替换引擎
   git.js                    单行内联 Blame、流式分页文件历史、Diff、只读版本与受控写操作
   terminal.js               懒启动终端 PTY / 管道服务、白名单 Shell 与进程树清理
 src/client/
   panel.js                  client.panel.js 构建入口
-  controller.js             状态机与全部业务逻辑控制器
+  controller.js             状态机、单活生命周期与全部业务逻辑控制器
+  workspace-lifecycle.js    工作区快照 LRU、脏草稿保护与状态转换分类
+  chat-reference.js         Windows 规范化 @path:line 与含空格引号外行号格式化
   api.js                    携带 CSRF 校验头的 fetch/NDJSON 封装
   primitives.js             原生 FileTypeIcon/Menu/Modal 封装与兜底
   styles.js                 对齐 dsh-source-control 的统一样式表

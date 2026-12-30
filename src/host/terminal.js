@@ -19,7 +19,7 @@ import path from 'node:path'
 
 import { guestEnvironment } from './file-ops.js'
 import { CodekitError, resolveWorkspaceTarget } from './fs-utils.js'
-import { listRegisteredWorkspaces } from './workspaces.js'
+import { requireScopedWorkspace } from './workspaces.js'
 
 export const MAX_TERMINAL_SESSIONS = 8
 export const MAX_REPLAY_BYTES = 64 * 1024
@@ -337,14 +337,7 @@ export function createTerminalService(ctx, options = {}) {
     if (sessions.size >= maxSessions) {
       throw new CodekitError(`最多同时打开 ${maxSessions} 个终端会话`, 'too-many-sessions', 429)
     }
-    const workspaceId = input.workspaceId
-    if (typeof workspaceId !== 'string' || workspaceId.length === 0) {
-      throw new CodekitError('缺少工作区标识', 'workspace-required', 400)
-    }
-    const workspace = listRegisteredWorkspaces(ctx).find(item => item.id === workspaceId)
-    if (workspace === undefined) {
-      throw new CodekitError('工作区不存在或已移除', 'workspace-not-found', 404)
-    }
+    const workspace = await requireScopedWorkspace(ctx, input)
     let rootReal
     try {
       rootReal = await fsImpl.realpath(workspace.path)

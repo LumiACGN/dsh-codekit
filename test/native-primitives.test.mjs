@@ -146,9 +146,10 @@ fakeRequire.async = async specifier => {
 }
 
 const plugin = shellSpec.factory(fakeRequire)
-assert.deepEqual(plugin.inject, ['slots', 'locale'])
+assert.deepEqual(plugin.inject, ['slots', 'locale', 'sidebarRightTabs'])
 
 const registrations = []
+const tabDefinitions = []
 const fakeCtx = {
   effect(callback) { callback(); return () => {} },
   locale: {
@@ -157,6 +158,9 @@ const fakeCtx = {
     getLocale() { return { active: 'zh' } },
     subscribe() { return () => {} },
   },
+  sidebarRightTabs: {
+    register(definition) { tabDefinitions.push(definition); return () => {} },
+  },
   slots: {
     inject(_name, callback) { callback(); return () => {} },
     register(options, Component) { registrations.push({ options, Component }); return () => {} },
@@ -164,9 +168,14 @@ const fakeCtx = {
 }
 plugin.apply(fakeCtx)
 assert.equal(asyncLoads.length, 0, '启动时不应提前加载 client.panel.js')
+assert.equal(tabDefinitions.length, 1, '应注册右侧分屏标签页')
+assert.equal(tabDefinitions[0].kind, 'codekit')
+assert.equal(tabDefinitions[0].keepMounted, false)
+assert.equal(registrations.some(item => item.options.name === 'main' || item.options.name === 'sidebar.panellist'), false)
 
-const mainEntry = registrations.find(item => item.options.name === 'main')
-const loader = mainEntry.options.inject().codekitLoader
+const tabEntry = registrations.find(item => item.options.name === 'sidebar.right.pane.tab')
+assert.ok(tabEntry, '应注册 sidebar.right.pane.tab 插槽')
+const loader = tabEntry.options.inject().codekitLoader
 const panelRuntime = await loader.ensure()
 assert.deepEqual(asyncLoads, ['./client.panel.js'])
 const controller = panelRuntime.controller

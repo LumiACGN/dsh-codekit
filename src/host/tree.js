@@ -21,7 +21,7 @@ import {
   resolveWorkspaceTarget,
   writeFully,
 } from './fs-utils.js'
-import { listRegisteredWorkspaces } from './workspaces.js'
+import { requireScopedWorkspace, resolveSessionWorkspace } from './workspaces.js'
 
 export { CodekitError, normalizeRelativePath }
 
@@ -132,15 +132,6 @@ export function createTreeService(ctx, options = {}) {
   const ignoredDirectories = normalizeIgnoredDirectories(options.ignoredDirectories)
   const ignoredKeys = new Set(ignoredDirectories.map(name => name.toLowerCase()))
 
-  function requireWorkspace(workspaceId) {
-    if (typeof workspaceId !== 'string' || workspaceId.length === 0) {
-      throw new CodekitError('缺少工作区标识', 'workspace-required', 400)
-    }
-    const workspace = listRegisteredWorkspaces(ctx).find(item => item.id === workspaceId)
-    if (workspace === undefined) throw new CodekitError('工作区不存在或已移除', 'workspace-not-found', 404)
-    return workspace
-  }
-
   async function workspaceRoot(workspace) {
     try {
       return await fsImpl.realpath(workspace.path)
@@ -152,10 +143,12 @@ export function createTreeService(ctx, options = {}) {
     }
   }
 
-  /** 只读元数据：工作区清单与限制值，不扫描目录。 */
-  function bootstrap() {
+  /** 只读元数据：当前对话绑定工作区与限制值，不扫描目录。 */
+  async function bootstrap(input = {}) {
+    const workspace = await resolveSessionWorkspace(ctx, input)
     return {
-      workspaces: listRegisteredWorkspaces(ctx),
+      bound: workspace !== null,
+      workspace,
       maxFileBytes,
       largeFileBytes: DEFAULT_LARGE_FILE_BYTES,
       ignoredDirectories: [...ignoredDirectories],
@@ -164,11 +157,11 @@ export function createTreeService(ctx, options = {}) {
 
   /**
    * 读取单层目录。只返回目录与普通文件；符号链接与特殊文件不返回。
-   * @param {{ workspaceId: unknown, path?: unknown }} input 请求。
+   * @param {{ sessionId?: unknown, workspaceId?: unknown, path?: unknown }} input 请求。
    * @returns {Promise<{ path: string, entries: object[] }>} 当前层条目。
    */
   async function listDirectory(input = {}) {
-    const workspace = requireWorkspace(input.workspaceId)
+    const workspace = await requireScopedWorkspace(ctx, input)
     const rootReal = await workspaceRoot(workspace)
     const target = await resolveWorkspaceTarget(fsImpl, rootReal, input.path, {
       allowRoot: true,
@@ -201,7 +194,7 @@ export function createTreeService(ctx, options = {}) {
    * @returns {Promise<object>} text / binary / too-large 三种结果之一。
    */
   async function readFile(input = {}) {
-    const workspace = requireWorkspace(input.workspaceId)
+    const workspace = await requireScopedWorkspace(ctx, input)
     const rootReal = await workspaceRoot(workspace)
     const resolved = await resolveWorkspaceTarget(fsImpl, rootReal, input.path, {
       allowRoot: false,
@@ -263,7 +256,7 @@ export function createTreeService(ctx, options = {}) {
    * @returns {Promise<{ size: number, mtimeMs: number }>} 保存后的文件元信息。
    */
   async function saveFile(input = {}) {
-    const workspace = requireWorkspace(input.workspaceId)
+    const workspace = await requireScopedWorkspace(ctx, input)
     const rootReal = await workspaceRoot(workspace)
     const resolved = await resolveWorkspaceTarget(fsImpl, rootReal, input.path, {
       allowRoot: false,

@@ -21,7 +21,7 @@ import {
   mapFileSystemError,
   resolveWorkspaceTarget,
 } from './fs-utils.js'
-import { listRegisteredWorkspaces } from './workspaces.js'
+import { requireScopedWorkspace } from './workspaces.js'
 
 export { isInsideRoot }
 
@@ -407,15 +407,6 @@ export function createFileOpsService(ctx, options = {}) {
     })
   }
 
-  function workspaceById(workspaceId) {
-    if (typeof workspaceId !== 'string' || workspaceId.length === 0) {
-      throw new CodekitError('缺少工作区标识', 'workspace-required', 400)
-    }
-    const workspace = listRegisteredWorkspaces(ctx).find(item => item.id === workspaceId)
-    if (workspace === undefined) throw new CodekitError('工作区不存在或已移除', 'workspace-not-found', 404)
-    return workspace
-  }
-
   async function workspaceRoot(workspace) {
     try {
       return await fsImpl.realpath(workspace.path)
@@ -425,8 +416,8 @@ export function createFileOpsService(ctx, options = {}) {
     }
   }
 
-  async function existingTarget(workspaceId, relativePath, allowRoot) {
-    const workspace = workspaceById(workspaceId)
+  async function existingTarget(scopeInput, relativePath, allowRoot) {
+    const workspace = await requireScopedWorkspace(ctx, scopeInput)
     const root = await workspaceRoot(workspace)
     const resolved = await resolveWorkspaceTarget(fsImpl, root, relativePath, {
       allowRoot,
@@ -443,8 +434,8 @@ export function createFileOpsService(ctx, options = {}) {
     }
   }
 
-  async function existingParent(workspaceId, parentPath) {
-    const workspace = workspaceById(workspaceId)
+  async function existingParent(scopeInput, parentPath) {
+    const workspace = await requireScopedWorkspace(ctx, scopeInput)
     const root = await workspaceRoot(workspace)
     const resolved = await resolveWorkspaceTarget(fsImpl, root, parentPath, {
       allowRoot: true,
@@ -469,7 +460,7 @@ export function createFileOpsService(ctx, options = {}) {
   async function createEntry(input = {}) {
     const kind = input.kind === 'folder' ? 'folder' : (input.kind === 'file' ? 'file' : null)
     if (kind === null) throw new CodekitError('未知的文件类型', 'invalid-kind', 400)
-    const parent = await existingParent(input.workspaceId, input.parentPath)
+    const parent = await existingParent(input, input.parentPath)
     const relativeName = validateCreateRelativePath(input.name, kind)
     const segments = relativeName.split('/')
     const logicalPath = parent.relativePath === '' ? relativeName : `${parent.relativePath}/${relativeName}`
@@ -521,7 +512,7 @@ export function createFileOpsService(ctx, options = {}) {
       }
       throw mapFileSystemError(error)
     }
-    const indexWarning = kind === 'file' ? await syncIndex('addFile', [parent.workspace.id, logicalPath]) : null
+    const indexWarning = kind === 'file' ? await syncIndex('addFile', [input, logicalPath]) : null
     return {
       workspaceId: parent.workspace.id,
       relativePath: logicalPath,
@@ -533,7 +524,7 @@ export function createFileOpsService(ctx, options = {}) {
   }
 
   async function renameEntry(input = {}) {
-    const source = await existingTarget(input.workspaceId, input.relativePath, false)
+    const source = await existingTarget(input, input.relativePath, false)
     if (source.kind !== 'file' && source.kind !== 'folder') {
       throw new CodekitError('只支持重命名普通文件或文件夹', 'invalid-path', 400)
     }
@@ -575,7 +566,7 @@ export function createFileOpsService(ctx, options = {}) {
         throw mapFileSystemError(error)
       }
     }
-    const indexWarning = await syncIndex('renamePath', [source.workspace.id, source.relativePath, newPath])
+    const indexWarning = await syncIndex('renamePath', [input, source.relativePath, newPath])
     return {
       workspaceId: source.workspace.id,
       oldPath: source.relativePath,
@@ -587,7 +578,7 @@ export function createFileOpsService(ctx, options = {}) {
   }
 
   async function prepareDelete(input = {}) {
-    const target = await existingTarget(input.workspaceId, input.relativePath, false)
+    const target = await existingTarget(input, input.relativePath, false)
     if (target.kind !== 'file' && target.kind !== 'folder') {
       throw new CodekitError('只支持删除普通文件或文件夹', 'invalid-path', 400)
     }
@@ -614,7 +605,7 @@ export function createFileOpsService(ctx, options = {}) {
   }
 
   async function deleteEntry(input = {}) {
-    const target = await existingTarget(input.workspaceId, input.relativePath, false)
+    const target = await existingTarget(input, input.relativePath, false)
     if (target.kind !== 'file' && target.kind !== 'folder') {
       throw new CodekitError('只支持删除普通文件或文件夹', 'invalid-path', 400)
     }
@@ -648,7 +639,7 @@ export function createFileOpsService(ctx, options = {}) {
       }
       via = 'permanent'
     }
-    const indexWarning = await syncIndex('removePath', [target.workspace.id, target.relativePath])
+    const indexWarning = await syncIndex('removePath', [input, target.relativePath])
     return {
       workspaceId: target.workspace.id,
       relativePath: target.relativePath,
@@ -700,7 +691,7 @@ export function createFileOpsService(ctx, options = {}) {
   }
 
   async function reveal(input = {}) {
-    const target = await existingTarget(input.workspaceId, input.relativePath, true)
+    const target = await existingTarget(input, input.relativePath, true)
     const isDirectory = target.kind === 'folder'
     if (!isDirectory && target.kind !== 'file') throw new CodekitError('目标不是文件或文件夹', 'invalid-path', 400)
     const desktop = desktopService()
@@ -817,7 +808,7 @@ export function createFileOpsService(ctx, options = {}) {
 
   async function openExternal(input = {}) {
     rejectClientEditorPath(input)
-    const target = await existingTarget(input.workspaceId, input.relativePath, false)
+    const target = await existingTarget(input, input.relativePath, false)
     if (target.kind !== 'file') throw new CodekitError('只能使用外部编辑器打开文件', 'not-a-file', 400)
     const rawPreference = input.preference === undefined || input.preference === null || input.preference === ''
       ? 'auto'

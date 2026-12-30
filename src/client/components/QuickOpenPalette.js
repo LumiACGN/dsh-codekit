@@ -103,15 +103,15 @@ export function createQuickOpenPalette(React, { Icons, FileIcon }) {
       return () => clearTimeout(timer)
     }, [query])
 
-    const workspaceIdsKey = state.workspaces.map(item => item.id).join('\0')
+    const workspaceId = state.workspace?.id ?? ''
     const indexedFiles = React.useMemo(() => {
-      const ids = new Set(state.workspaces.map(item => item.id))
-      return state.pathIndex.files.filter(entry => ids.has(entry.workspaceId))
-    }, [state.pathIndex.files, workspaceIdsKey])
+      if (!workspaceId) return []
+      return state.pathIndex.files.filter(entry => entry.workspaceId === workspaceId)
+    }, [state.pathIndex.files, workspaceId])
     const recentFiles = React.useMemo(() => {
-      const ids = new Set(state.workspaces.map(item => item.id))
-      return state.recentFiles.filter(item => ids.has(item.workspaceId))
-    }, [state.recentFiles, workspaceIdsKey])
+      if (!workspaceId) return []
+      return state.recentFiles.filter(item => item.workspaceId === workspaceId)
+    }, [state.recentFiles, workspaceId])
 
     React.useEffect(() => {
       let cancelled = false
@@ -181,7 +181,6 @@ export function createQuickOpenPalette(React, { Icons, FileIcon }) {
       }
     }, [selectedIndex, results])
 
-    const workspaceTitles = new Map(state.workspaces.map(item => [item.id, item.title]))
     const activeTab = state.tabs.find(tab => tab.id === state.activeTabId) ?? null
     const index = state.pathIndex
 
@@ -261,7 +260,6 @@ export function createQuickOpenPalette(React, { Icons, FileIcon }) {
     } else {
       content = results.map((result, indexPosition) => {
         const entry = result.entry
-        const workspaceTitle = workspaceTitles.get(entry.workspaceId) ?? entry.workspaceId
         return h('button', {
           key: `${entry.workspaceId}:${entry.relativePath}`,
           type: 'button',
@@ -271,7 +269,7 @@ export function createQuickOpenPalette(React, { Icons, FileIcon }) {
           'aria-selected': indexPosition === selectedIndex,
           className: `dck-quick-result${indexPosition === selectedIndex ? ' dck-quick-selected' : ''}`,
           'data-index': indexPosition,
-          title: `${workspaceTitle} / ${entry.relativePath}`,
+          title: entry.relativePath,
           onMouseDown: event => { if (typeof event?.preventDefault === 'function') event.preventDefault() },
           onMouseEnter: () => setSelectedIndex(indexPosition),
           onClick: () => commit(indexPosition),
@@ -287,7 +285,6 @@ export function createQuickOpenPalette(React, { Icons, FileIcon }) {
               : null,
           ),
           h('span', { className: 'dck-quick-result-path' },
-            `${workspaceTitle} / `,
             renderQuickHighlight(h, entry.relativePath, result.pathPositions),
           ),
         ),

@@ -31,6 +31,7 @@ const ACTIONS = new Set([
   'saveFile',
   'pathIndex',
   'refreshPathIndex',
+  'evictPathIndex',
   'searchText',
   'replaceSearch',
   'createEntry',
@@ -304,17 +305,20 @@ export function createApiHandler({
         return
       }
       let value
-      if (action === 'bootstrap') value = service.bootstrap()
+      if (action === 'bootstrap') value = await service.bootstrap(body)
       else if (action === 'listDirectory') value = await service.listDirectory(body)
       else if (action === 'readFile') value = await service.readFile(body)
       else if (action === 'saveFile') {
         value = await service.saveFile(body)
         if (typeof indexService?.addFile === 'function') {
-          void indexService.addFile(body.workspaceId, body.path).catch(() => {})
+          void indexService.addFile({ sessionId: body.sessionId, workspaceId: body.workspaceId }, body.path).catch(() => {})
         }
         if (typeof gitService?.invalidateFileCache === 'function') {
-          void gitService.invalidateFileCache(body.workspaceId, body.path)
+          void gitService.invalidateFileCache({ sessionId: body.sessionId, workspaceId: body.workspaceId }, body.path)
         }
+      } else if (action === 'evictPathIndex') {
+        indexService?.evict?.()
+        value = { ok: true }
       } else {
         if (indexService === null || typeof indexService?.getSnapshot !== 'function') {
           throw new CodekitError('路径索引服务不可用', 'index-unavailable', 503)
@@ -324,7 +328,7 @@ export function createApiHandler({
           if (typeof indexService.refresh !== 'function') {
             throw new CodekitError('路径索引服务不可用', 'index-unavailable', 503)
           }
-          value = await indexService.refresh()
+          value = await indexService.refresh(body)
         }
       }
       sendJson(res, 200, { ok: true, value })

@@ -353,7 +353,75 @@ function createFakeViews() {
   manager.closeTab('t1-renamed')
   assert.equal(views.at(-1).destroyed, true, '关闭活动标签必须销毁 EditorView')
   assert.equal(manager.getText('t1-renamed'), null, '关闭标签必须释放 EditorState 缓存')
-  assert.equal(manager.getStats().openTabs, 3)
+  // 打开第 4 个干净未挂载标签时，最早的干净标签 large 已按 LRU(3) 自动逐出。
+  assert.equal(manager.getStats().openTabs, 2)
+
+  // LRU(3) 逐出：干净后台标签超出上限自动逐出并回调 onTabEvicted；脏标签绝不逐出。
+  const evicted = []
+  const lruViews = createFakeViews()
+  const lruManager = runtime.createEditorWorkspace({
+    loadChunk,
+    getLocale: () => 'zh',
+    maxCleanTabStates: 3,
+    onTabEvicted: (id, cursor) => evicted.push([id, cursor]),
+    createView: lruViews.createView,
+  })
+  await lruManager.openTab({ id: 'c1', path: 'c1.txt', doc: '1\n2\n3\n', large: false })
+  await lruManager.openTab({ id: 'c2', path: 'c2.txt', doc: 'two\n', large: false })
+  await lruManager.openTab({ id: 'c3', path: 'c3.txt', doc: 'three\n', large: false })
+  await lruManager.openTab({ id: 'dirty1', path: 'd.txt', doc: 'dirty\n', large: false, initialDirty: true })
+  await lruManager.openTab({ id: 'c4', path: 'c4.txt', doc: 'four\n', large: false })
+  assert.equal(evicted.length, 1)
+  assert.equal(evicted[0][0], 'c1', '最早未修改的后台标签应被 LRU 逐出')
+  assert.equal(lruManager.getText('c1'), null)
+  assert.equal(lruManager.getText('dirty1'), 'dirty\n', '脏标签绝不能被 LRU 逐出')
+  lruManager.dispose()
+
+  // onAddToChatShortcut 与 onSelectionChange（选中、滚动清空、失焦清空）
+  let shortcutTabId = null
+  const selectionEvents = []
+  const chatViews = createFakeViews()
+  const chatCreateView = config => {
+    const view = chatViews.createView(config)
+    view.hasFocus = true
+    view.coordsAtPos = () => ({ left: 100, top: 200, right: 102, bottom: 218 })
+    view.scrollDOM = {
+      scrollTop: 0,
+      scrollLeft: 0,
+      listeners: new Map(),
+      addEventListener(type, fn) { this.listeners.set(type, fn) },
+      removeEventListener(type, fn) { if (this.listeners.get(type) === fn) this.listeners.delete(type) },
+    }
+    return view
+  }
+  const chatManager = runtime.createEditorWorkspace({
+    loadChunk,
+    getLocale: () => 'zh',
+    onAddToChatShortcut: id => { shortcutTabId = id },
+    onSelectionChange: event => selectionEvents.push(event),
+    createView: chatCreateView,
+  })
+  await chatManager.openTab({ id: 'chat-1', path: 'src/app.js', doc: 'line1\nline2\nline3\n', large: false })
+  const chatView = chatManager.mount('chat-1', 'host-chat')
+  chatView.dispatch({ selection: { anchor: 0, head: 11 } })
+  chatManager.handleUpdate('chat-1', { state: chatView.state, selectionSet: true, docChanged: false, focusChanged: false })
+  assert.equal(selectionEvents.at(-1).empty, false)
+  assert.equal(selectionEvents.at(-1).fromLine, 1)
+  assert.equal(selectionEvents.at(-1).toLine, 2)
+  assert.deepEqual(chatManager.getSelectionLineRange('chat-1'), { hasSelection: true, fromLine: 1, toLine: 2 })
+  // 滚动时立即通知清空悬浮胶囊
+  chatView.scrollDOM.listeners.get('scroll')?.()
+  assert.equal(selectionEvents.at(-1).empty, true)
+  assert.equal(chatView.scrollDOM.listeners.size, 1)
+  // 失焦时立即清空
+  chatView.hasFocus = false
+  chatManager.handleUpdate('chat-1', { state: chatView.state, selectionSet: false, docChanged: false, focusChanged: true })
+  assert.equal(selectionEvents.at(-1).empty, true)
+  // Mod-l 回调验证
+  chatManager.onAddToChatShortcut('chat-1')
+  assert.equal(shortcutTabId, 'chat-1')
+  chatManager.dispose()
+  assert.equal(chatView.scrollDOM.listeners.size, 0, 'dispose 必须移除 scroll 监听')
 
   // 只读历史版本标签 + 单行内联 Blame decoration + 光标变化回调
   const cursorEvents = []

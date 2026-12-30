@@ -602,6 +602,28 @@ function fakeDeletePath(workspaceId, relativePath) {
   return { kind: 'file', nonEmpty: false, entryCount: 0 }
 }
 
+let activeSessionWorkspaceId = 'ws-a'
+let evictPathIndexCalls = 0
+let lastActiveChatId = 'chat-1'
+let lastAddedReferences = []
+let focusInputCalls = 0
+let submitInputCalls = 0
+let canInsertRefs = true
+const sessionWorkspaceMap = new Map([
+  ['chat-1', 'D:/work/alpha'],
+  ['chat-2', 'D:/work/alpha'],
+  ['chat-b', 'D:/work/beta'],
+  ['chat-c', 'D:/work/gamma'],
+  ['chat-none', null],
+])
+const uiSessionSubs = new Set()
+let currentUiSessionKey = 'chat-1'
+function setUiSession(key) {
+  currentUiSessionKey = key
+  lastActiveChatId = key
+  for (const fn of [...uiSessionSubs]) fn()
+}
+
 async function fakeFetch(url, init = {}) {
   assert.equal(init.headers?.['x-dsh-codekit'], '1', '请求必须携带 CSRF 校验头')
   assert.equal(init.headers?.['content-type'], 'application/json', '请求必须声明 JSON Content-Type')
@@ -614,12 +636,25 @@ async function fakeFetch(url, init = {}) {
   const payload = init.body ? JSON.parse(init.body) : {}
   calls.push({ action, payload })
   if (action === 'bootstrap') {
+    const sid = payload.sessionId
+    const mappedPath = sid && sessionWorkspaceMap.has(sid) ? sessionWorkspaceMap.get(sid) : undefined
+    const ws = mappedPath === null
+      ? null
+      : (mappedPath !== undefined
+        ? workspaces.find(item => item.path === mappedPath) ?? null
+        : (workspaces.find(item => item.id === (payload.workspaceId ?? activeSessionWorkspaceId)) ?? workspaces[0]))
+    if (ws !== null) activeSessionWorkspaceId = ws.id
     return response({
-      workspaces,
+      bound: ws !== null,
+      workspace: ws,
       maxFileBytes: 2 * 1024 * 1024,
       largeFileBytes: 1024 * 1024,
       ignoredDirectories: ['node_modules', '.git'],
     })
+  }
+  if (action === 'evictPathIndex') {
+    evictPathIndexCalls += 1
+    return response({ ok: true })
   }
   if (action === 'listDirectory') {
     if (failNextListDirectory) {
@@ -1159,12 +1194,24 @@ fakeRequire.async = async specifier => {
   throw new Error(`unexpected editor chunk ${specifier}`)
 }
 const plugin = captured.factory(fakeRequire)
-assert.deepEqual(plugin.inject, ['slots', 'locale'])
+assert.deepEqual(plugin.inject, ['slots', 'locale', 'sidebarRightTabs'])
 
 let zhDictionary = {}
 let enDictionary = {}
 let activeDictionary = {}
 const registrations = []
+const rightTabRegistrations = []
+const sessionBindings = new Map()
+for (const [sid, wd] of sessionWorkspaceMap) {
+  const ctxObj = { sessionId: sid }
+  sessionBindings.set(sid, {
+    ctx: ctxObj,
+    session: {
+      workingDirectory: () => wd,
+      subscribe: () => () => {},
+    },
+  })
+}
 const fakeCtx = {
   effect(callback) {
     callback()
@@ -1192,6 +1239,38 @@ const fakeCtx = {
       return () => {}
     },
   },
+  sidebarRightTabs: {
+    register(definition) {
+      rightTabRegistrations.push(definition)
+      return () => {}
+    },
+  },
+  uiSession: {
+    adapter: {
+      current: {
+        getSnapshot: () => ({ key: currentUiSessionKey }),
+        subscribe(fn) { uiSessionSubs.add(fn); return () => uiSessionSubs.delete(fn) },
+      },
+    },
+  },
+  sessions: {
+    binding(id) { return sessionBindings.get(id) ?? null },
+  },
+  conversation: {
+    input: {
+      for(bindingCtx) {
+        return {
+          canInsertReferences: () => canInsertRefs,
+          addReferences(items) {
+            lastAddedReferences.push({ chatId: bindingCtx.sessionId, items })
+            return true
+          },
+          focus() { focusInputCalls += 1 },
+          submit() { submitInputCalls += 1 },
+        }
+      },
+    },
+  },
   slots: {
     inject(_name, callback) {
       callback()
@@ -1212,22 +1291,24 @@ assert.deepEqual(
 )
 assert.equal(zhDictionary.panel, '代码工作台')
 assert.equal(enDictionary.panel, 'Code Workbench')
+assert.equal(rightTabRegistrations.length, 1, '应注册右侧分屏标签页')
+assert.equal(rightTabRegistrations[0].kind, 'codekit')
+assert.equal(rightTabRegistrations[0].keepMounted, false)
+assert.equal(rightTabRegistrations[0].title(), '代码工作台')
+assert.equal(registrations.some(item => item.options.name === 'sidebar.panellist' || item.options.name === 'main'), false, '不得注册旧左侧全局入口或 main')
 assert.deepEqual(
   registrations.map(item => `${item.options.name}#${item.options.key ?? item.options.id}`),
-  ['sidebar.panellist#codekit', 'main#codekit'],
+  ['sidebar.right.pane.tab#@lumiacgn/dsh-codekit'],
 )
-assert.equal(registrations[0].options.order, 21)
-assert.equal(registrations[0].options.label(), '代码工作台')
 
-const sidebarEntry = registrations.find(item => item.options.name === 'sidebar.panellist')
-const mainEntry = registrations.find(item => item.options.name === 'main')
-const entryIcon = sidebarEntry.Component({ size: 20 })
-assert.equal(typeof entryIcon.type, 'string')
-const entrySvg = entryIcon.children?.[0]
+const guideIcon = rightTabRegistrations[0].guide[0].icon({ size: 20 })
+assert.equal(typeof guideIcon.type, 'string')
+const entrySvg = guideIcon.children?.[0]
 assert.equal(entrySvg?.type, 'svg')
 assert.equal(entrySvg?.props?.fill, 'none')
 assert.equal(entrySvg?.props?.stroke, 'currentColor')
 assert.equal((entrySvg?.children ?? []).some(child => child?.type === 'rect'), false, '侧栏图标不应套实心底框')
+const mainEntry = registrations.find(item => item.options.name === 'sidebar.right.pane.tab')
 const face = mainEntry.options.inject()
 assert.equal(typeof face.codekitLoader.ensure, 'function')
 assert.equal(face.codekitLoader.locale, fakeCtx.locale)
@@ -1250,15 +1331,14 @@ const bootTwo = controller.boot()
 assert.equal(bootOne, bootTwo, '并发 boot 应复用同一个启动 Promise')
 await bootOne
 assert.equal(stateOf().booted, true)
+assert.equal(stateOf().bound, true)
 assert.equal(editorChunkRequests.length, 0, '启动文件树时不应加载编辑器运行时')
-assert.equal(stateOf().workspaces.length, 6)
+assert.equal(stateOf().workspace.id, 'ws-a')
 assert.equal(calls.filter(entry => entry.action === 'bootstrap').length, 1)
 const rootListCalls = calls.filter(entry => entry.action === 'listDirectory')
-assert.equal(rootListCalls.length, 6)
-assert.ok(rootListCalls.every(entry => entry.payload.path === ''), '启动时只允许读取各工作区根层')
+assert.equal(rootListCalls.length, 1)
+assert.equal(rootListCalls[0].payload.path, '', '启动时只允许读取当前工作区根层')
 assert.equal(rootListCalls.some(entry => entry.payload.path === 'src'), false, '启动时严禁读取子目录')
-assert.ok(rootListPeak <= 4, `列表并发不得超过 4，实际峰值 ${rootListPeak}`)
-assert.equal(rootListPeak, 4, '6 个工作区根应把并发打到上限 4')
 
 const rootAKey = fileKey('ws-a', '')
 const srcKey = fileKey('ws-a', 'src')
@@ -1749,7 +1829,7 @@ assert.equal(stateOf().pathIndex.files.length, 4)
 
 await controller.prefetchPathIndex()
 const prefetchCall = calls.filter(entry => entry.action === 'pathIndex').at(-1)
-assert.deepEqual(prefetchCall.payload, { includeFiles: false }, '面板预取只触发宿主缓存/重建，不向客户端复制完整路径数组')
+assert.deepEqual(prefetchCall.payload, { includeFiles: false, workspaceId: 'ws-a' }, '面板预取只触发当前工作区宿主缓存/重建，不向客户端复制完整路径数组')
 assert.equal(stateOf().pathIndex.files.length, 4, '预取不应改变当前客户端索引快照')
 controller.releasePathIndex()
 assert.equal(stateOf().pathIndex.status, 'idle')
@@ -1854,18 +1934,12 @@ assert.equal(searchOf().totalMatches, 1)
 manager.type(indexId, 'const needle = 1\n')
 await controller.runSearch()
 assert.equal(searchOf().totalMatches, 2)
-controller.toggleSearchWorkspace('ws-a')
-assert.equal(searchOf().collapsedWorkspaces['ws-a'], true)
-controller.toggleSearchWorkspace('ws-a')
-assert.notEqual(searchOf().collapsedWorkspaces['ws-a'], true)
 controller.toggleSearchFile(indexId)
 assert.equal(searchOf().collapsedFiles[indexId], false)
 controller.toggleSearchFile(indexId)
 assert.equal(searchOf().collapsedFiles[indexId], true)
 controller.setAllSearchCollapsed(false)
-assert.equal(searchOf().collapsedWorkspaces['ws-a'], false)
 controller.setAllSearchCollapsed(true)
-assert.equal(searchOf().collapsedWorkspaces['ws-a'], true)
 assert.equal(searchOf().collapsedFiles[indexId], true)
 controller.setAllSearchCollapsed(false)
 await controller.requestReplaceAll()
@@ -1964,8 +2038,8 @@ calls.length = 0
 await controller.refresh()
 assert.equal(calls[0].action, 'bootstrap')
 const refreshLists = calls.filter(entry => entry.action === 'listDirectory')
-assert.equal(refreshLists.length, 6, '刷新只重新读取根层')
-assert.ok(refreshLists.every(entry => entry.payload.path === ''), '刷新不应递归读取深层目录')
+assert.equal(refreshLists.length, 1, '刷新只重新读取当前工作区根层')
+assert.equal(refreshLists[0].payload.path, '', '刷新不应递归读取深层目录')
 assert.equal(stateOf().nodes[rootAKey].expanded, true)
 assert.equal(stateOf().nodes[rootAKey].loading, false)
 assert.ok(stateOf().nodes[rootAKey].children.includes(fileKey('ws-a', 'new.txt')), '刷新应拿到新增的根层文件')
@@ -2033,7 +2107,8 @@ function textOf(value) {
 }
 
 async function snapshot() {
-  return panelRuntime.CodekitPanel({ codekit: controller, codekitLocale: fakeCtx.locale })
+  const out = panelRuntime.CodekitPanel({ codekit: controller, codekitLocale: fakeCtx.locale })
+  return typeof out?.type === 'function' ? out.type({ ...out.props, children: out.children }) : out
 }
 
 async function openForUi() {
@@ -2066,7 +2141,11 @@ assert.ok(byClass('dck-root').length === 1)
 for (const className of ['dck-header', 'dck-activity', 'dck-sidebar', 'dck-resizer', 'dck-editor', 'dck-tabs', 'dck-crumbs', 'dck-editor-host', 'dck-save-btn', 'dck-tab-active']) {
   assert.ok(byClass(className).length > 0, `界面应包含 .${className}`)
 }
-assert.ok(text.includes('CodeKit'))
+assert.equal(byClass('dck-act').length, 2, 'Activity Bar 只能有两个切换图标')
+assert.deepEqual(
+  byClass('dck-act').map(item => item.props.title),
+  ['资源管理器', '全局搜索'],
+)
 assert.ok(text.includes('资源管理器'))
 assert.ok(text.includes('Alpha'))
 assert.ok(text.includes('README.md'))
@@ -2075,11 +2154,6 @@ assert.match(stateOf().files[readmeId].languageError ?? '', /语言分片加载�
 assert.ok(text.includes('语法高亮加载失败，已降级为纯文本'), '语言分片失败时应显示降级提示')
 assert.equal(controller.getEditorManager().getText(readmeId), '# Alpha\n')
 assert.equal(text.includes('node_modules'), false, '默认 UI 不应显示已忽略目录')
-assert.equal(byClass('dck-act').length, 2, 'Activity Bar 只能有两个切换图标')
-assert.deepEqual(
-  byClass('dck-act').map(item => item.props.title),
-  ['资源管理器', '全局搜索'],
-)
 const sidebar = byClass('dck-sidebar')[0]
 assert.equal(sidebar.props.style.width, '320px')
 const quickTrigger = byClass('dck-quick').find(item => item.type === 'button')
@@ -2127,7 +2201,7 @@ assert.equal(byClass('dck-tab-close').length, 3)
   assert.equal(closeKeyStopped, true, '关闭按钮的 Enter/Space 不应冒泡到标签触发 preventDefault')
 }
 const crumbTexts = byClass('dck-crumb').map(textOf)
-assert.deepEqual(crumbTexts, ['Alpha', 'README.md'])
+assert.deepEqual(crumbTexts, ['README.md'])
 const crumbMeta = byClass('dck-readonly')[0]
 assert.equal(textOf(crumbMeta), '8 B', '干净文本文件的面包屑只显示大小')
 assert.equal(byClass('dck-save-btn')[0].props.disabled, true, '干净文件的保存按钮应禁用')
@@ -2421,7 +2495,7 @@ assert.deepEqual(openToggleOpts.map(item => item.props['aria-pressed']), [true, 
   const include = pane.input('包含的文件')
   const exclude = pane.input('排除的文件')
   assert.ok(include && exclude)
-  assert.equal(include.props.placeholder, '*.php, src/**, workspace:工作区名')
+  assert.equal(include.props.placeholder, '*.php, src/**')
   assert.equal(exclude.props.placeholder, '*.min.js, vendor/**, runtime/**')
   const checkbox = pane.elements.find(item => item.type === 'input' && item.props.type === 'checkbox')
   assert.ok(checkbox, '过滤区应提供使用忽略规则开关')
@@ -2442,12 +2516,10 @@ assert.equal(searchOf().totalFiles, 2)
 pane = await renderSearchPane()
 assert.ok(textOf(pane.paneTree).includes('2 个文件中有 2 处匹配'))
 assert.equal(textOf(pane.byClass('dck-search-summary-meta')[0]), '引擎：node · 1 ms')
-assert.equal(pane.byClass('dck-search-workspace-toggle').length, 1)
-assert.ok(textOf(pane.byClass('dck-search-workspace-toggle')[0]).includes('Alpha'))
-assert.equal(pane.byClass('dck-search-workspace-toggle')[0].props['aria-expanded'], true)
+assert.equal(pane.byClass('dck-search-workspace-toggle').length, 0, '单工作区搜索结果不再渲染外层工作区折叠头')
 assert.deepEqual(pane.byClass('dck-search-file-name').map(item => textOf(item)), ['search-disk.txt', 'search-disk2.txt'])
 assert.deepEqual(pane.byClass('dck-search-file-path').map(item => textOf(item)), ['src', 'src'])
-assert.deepEqual(pane.byClass('dck-search-badge').map(item => textOf(item)), ['2', '1', '1'])
+assert.deepEqual(pane.byClass('dck-search-badge').map(item => textOf(item)), ['1', '1'])
 assert.equal(pane.byClass('dck-search-file-toggle').length, 2)
 assert.ok(pane.byClass('dck-search-file-toggle').every(item => item.props['aria-expanded'] === false), '文件分组默认折叠')
 assert.equal(pane.byClass('dck-search-match-row').length, 0, '折叠时不渲染行片段')
@@ -2603,11 +2675,7 @@ controller.toggleSearchOption('regex')
 controller.setSearchField('include', 'workspace:不存在的工作区')
 controller.setSearchField('query', 'needle')
 await controller.runSearch()
-assert.equal(searchOf().status, 'error')
-assert.match(searchOf().error, /未找到工作区/)
-pane = await renderSearchPane()
-assert.ok(textOf(pane.byClass('dck-search-error')[0]).includes('未找到工作区'))
-assert.ok(textOf(pane.byClass('dck-search-empty')[0]).includes('请修正上方提示'), '出错时不应显示空闲引导')
+assert.equal(searchOf().status, 'done', '单工作区模式下不再解析跨工作区 workspace: 语法报错')
 controller.setSearchField('include', '')
 controller.setSearchField('query', '')
 controller.toggleSearchOption('caseSensitive')
@@ -2644,7 +2712,9 @@ controller.clearSearchResults()
     nextMtime += 1000
     savedTexts.delete(key)
   }
-  await controller.refresh()
+  controller.syncContext({ visible: true, chatId: 'chat-c', workspacePath: 'D:/work/gamma' })
+  await settle()
+  await settle()
   await settle()
   const nodeC = relativePath => stateOf().nodes[fileKey('ws-c', relativePath)]
   assert.ok(nodeC(''))
@@ -2693,7 +2763,7 @@ controller.clearSearchResults()
   const fileMenuItems = treeNow.byClass('dck-menu-item')
   assert.deepEqual(
     treeNow.byClass('dck-menu-label').map(textOf),
-    ['打开', '查看文件历史', '复制路径', '复制相对路径', '重命名', '删除', '在文件资源管理器中显示', '使用外部编辑器打开'],
+    ['打开', '引用到对话', '查看文件历史', '复制路径', '复制相对路径', '重命名', '删除', '在文件资源管理器中显示', '使用外部编辑器打开'],
   )
   assert.deepEqual(treeNow.byClass('dck-menu-shortcut').map(textOf), ['F2', 'Delete'])
   assert.ok(hasPaneClass(fileMenuItems.find(item => textOf(item).startsWith('删除')), 'dck-menu-danger'), '删除应为危险操作样式')
@@ -2717,17 +2787,12 @@ controller.clearSearchResults()
   assert.equal(stateOf().contextMenu, null)
 
   controller.openTreeContextMenu(nodeC(''), { x: 500, y: 300 })
-  treeNow = await getTree()
-  let items = treeNow.byClass('dck-menu-label').map(textOf)
-  assert.deepEqual(items, ['新建文件', '新建文件夹', '在此工作区中查找', '在集成终端中打开', '复制路径', '在文件资源管理器中显示', '刷新此工作区', '折叠全部子目录'])
-  assert.equal(items.includes('重命名') || items.includes('删除'), false, '工作区根禁止重命名与删除')
-  assert.equal(treeNow.byClass('dck-menu-shortcut').length, 0)
-  controller.closeTreeContextMenu()
+  assert.equal(stateOf().contextMenu, null, '单工作区隐藏根不应弹出文件菜单或允许重命名/删除')
 
   controller.openTreeContextMenu(nodeC('work'), { x: 500, y: 300 })
   treeNow = await getTree()
-  items = treeNow.byClass('dck-menu-label').map(textOf)
-  assert.deepEqual(items, ['新建文件', '新建文件夹', '在此文件夹中查找', '在集成终端中打开', '复制路径', '复制相对路径', '重命名', '删除', '在文件资源管理器中显示'])
+  const items = treeNow.byClass('dck-menu-label').map(textOf)
+  assert.deepEqual(items, ['新建文件', '新建文件夹', '引用到对话', '在此文件夹中查找', '在集成终端中打开', '复制路径', '复制相对路径', '重命名', '删除', '在文件资源管理器中显示'])
   assert.deepEqual(treeNow.byClass('dck-menu-shortcut').map(textOf), ['F2', 'Delete'])
   controller.closeTreeContextMenu()
 
@@ -2749,14 +2814,6 @@ controller.clearSearchResults()
   assert.equal(stateOf().pendingDelete.trashSupported, true)
   controller.cancelDelete()
   assert.equal(stateOf().pendingDelete, null)
-  treeNow = await getTree()
-  const rootRow = treeNow.row('D:/work/gamma')
-  assert.ok(rootRow)
-  rootRow.props.onKeyDown({ key: 'F2', preventDefault() {}, stopPropagation() {}, isComposing: false })
-  rootRow.props.onKeyDown({ key: 'Delete', preventDefault() {}, stopPropagation() {}, isComposing: false })
-  await settle()
-  assert.equal(stateOf().inlineEdit, null, '工作区根 F2 不得重命名工作区')
-  assert.equal(stateOf().pendingDelete, null, '工作区根 Delete 不得删除工作区')
 
   // 树行可用 Windows 菜单键 / Shift+F10 打开菜单，并暴露 data 定位属性。
   notesRow = (await getTree()).row('notes.txt')
@@ -2824,8 +2881,9 @@ controller.clearSearchResults()
   assert.equal(stateOf().treeFocusRequest.relativePath, 'work/new-folder', '新建文件夹后应聚焦新节点')
 
   // 重命名打开中的文件：保留未保存草稿，同步标签路径/名称/活动标签与索引请求。
+  const managerC = controller.getEditorManager()
   controller.activateTab(keepId)
-  manager.type(keepId, 'export const v = 2\n')
+  managerC.type(keepId, 'export const v = 2\n')
   assert.equal(stateOf().files[keepId].dirty, true)
   controller.beginRenameInline(nodeC('work/keep.js'))
   controller.setInlineEditValue('renamed.ts')
@@ -2841,9 +2899,9 @@ controller.clearSearchResults()
   assert.equal(stateOf().tabs.find(tab => tab.id === renamedId)?.name, 'renamed.ts')
   assert.equal(stateOf().activeTabId, renamedId)
   assert.equal(stateOf().files[renamedId]?.dirty, true, '重命名不得丢失未保存状态')
-  assert.equal(manager.getRawText(renamedId), 'export const v = 2\n', '重命名不得丢失草稿')
-  assert.equal(manager.getRawText(keepId), null)
-  assert.ok(manager.renameCalls.some(call => call.oldId === keepId && call.newId === renamedId && call.path === 'work/renamed.ts'))
+  assert.equal(managerC.getRawText(renamedId), 'export const v = 2\n', '重命名不得丢失草稿')
+  assert.equal(managerC.getRawText(keepId), null)
+  assert.ok(managerC.renameCalls.some(call => call.oldId === keepId && call.newId === renamedId && call.path === 'work/renamed.ts'))
   assert.equal(nodeC('work/keep.js'), undefined)
   assert.equal(nodeC('work/renamed.ts')?.name, 'renamed.ts')
   assert.ok(stateOf().recentFiles.some(item => item.workspaceId === 'ws-c' && item.relativePath === 'work/renamed.ts'))
@@ -2862,11 +2920,11 @@ controller.clearSearchResults()
   assert.equal(files.has(oldFormatId), false)
   assert.ok(files.has(movedFormatId))
   assert.equal(stateOf().tabs.find(tab => tab.id === movedFormatId)?.path, 'work/helpers/format.ts')
-  assert.equal(manager.getRawText(movedFormatId) !== null, true)
+  assert.equal(managerC.getRawText(movedFormatId) !== null, true)
   assert.equal(nodeC('work/utils'), undefined)
   assert.ok(nodeC('work/helpers'))
   assert.ok(nodeC('work').children.includes(fileKey('ws-c', 'work/helpers')))
-  assert.ok(manager.renameCalls.some(call => call.oldId === oldFormatId && call.newId === movedFormatId))
+  assert.ok(managerC.renameCalls.some(call => call.oldId === oldFormatId && call.newId === movedFormatId))
   const moveCalls = calls.filter(entry => entry.action === 'listDirectory').slice(listCallsBeforeMove)
   assert.deepEqual(moveCalls.map(entry => entry.payload.path), ['work'])
 
@@ -2897,60 +2955,43 @@ controller.clearSearchResults()
   assert.equal(stateOf().toasts.at(-1)?.tone, 'success')
   await controller.revealTreeNode({ workspaceId: 'ws-c', path: 'work/notes.txt' })
   assert.equal(calls.at(-1).action, 'revealPath')
-  assert.deepEqual(calls.at(-1).payload, { workspaceId: 'ws-c', relativePath: 'work/notes.txt' })
+  assert.deepEqual(calls.at(-1).payload, { sessionId: 'chat-c', workspaceId: 'ws-c', relativePath: 'work/notes.txt' })
   await controller.revealTreeNode({ workspaceId: 'ws-c', path: '' })
-  assert.deepEqual(calls.at(-1).payload, { workspaceId: 'ws-c', relativePath: '' })
+  assert.deepEqual(calls.at(-1).payload, { sessionId: 'chat-c', workspaceId: 'ws-c', relativePath: '' })
 
-  // 在此文件夹/工作区中查找：写入结构化范围并聚焦搜索，不再拼进可编辑的 include 规则。
+  // 在此文件夹/工作区中查找：写入当前工作区路径前缀并聚焦搜索。
   const focusTickBeforeSearchFolder = searchOf().focusTick
   await controller.searchInFolder({ workspaceId: 'ws-c', path: 'work', kind: 'folder' })
   assert.equal(stateOf().view, 'search')
   assert.equal(stateOf().sidebarVisible, true)
   assert.equal(searchOf().include, '')
-  assert.equal(searchOf().scopeWorkspaceId, 'ws-c')
   assert.equal(searchOf().scopePathPrefix, 'work/')
   assert.equal(searchOf().focusTarget, 'query')
   assert.ok(searchOf().focusTick > focusTickBeforeSearchFolder)
   treeNow = await getTree()
   const scopeLabel = treeNow.byClass('dck-search-scope-label')[0]
-  assert.ok(scopeLabel && textOf(scopeLabel).includes('Gamma') && textOf(scopeLabel).includes('work/'),
-    '搜索面板应显示当前工作区和文件夹范围')
+  assert.ok(scopeLabel && textOf(scopeLabel).includes('work/'),
+    '搜索面板应显示当前文件夹范围')
   const clearScope = treeNow.elements.find(item => item.type === 'button' && textOf(item) === '清除范围')
   assert.ok(clearScope, '结构化范围应可清除')
   clearScope.props.onClick()
-  assert.equal(searchOf().scopeWorkspaceId, null)
   assert.equal(searchOf().scopePathPrefix, '')
   controller.selectView('explorer')
   assert.equal(stateOf().view, 'explorer')
-  await controller.searchInFolder({ workspaceId: 'ws-c', path: '', kind: 'workspace' })
-  assert.equal(searchOf().include, '')
-  assert.equal(searchOf().scopeWorkspaceId, 'ws-c')
-  assert.equal(searchOf().scopePathPrefix, '')
-  controller.clearSearchScope()
-  assert.equal(searchOf().scopeWorkspaceId, null)
-  controller.selectView('explorer')
   controller.setSearchField('query', '')
   controller.clearSearchResults()
 
-  // 刷新此工作区 / 折叠全部子目录：只请求当前工作区根，保留其他工作区。
+  // 刷新与折叠：只请求当前工作区根。
   const rootListBeforeRefresh = calls.filter(entry => entry.action === 'listDirectory').length
-  await controller.refreshWorkspaceTree({ workspaceId: 'ws-c' })
+  await controller.refresh()
   const localRefreshCalls = calls.filter(entry => entry.action === 'listDirectory').slice(rootListBeforeRefresh)
   assert.deepEqual(localRefreshCalls.map(entry => [entry.payload.workspaceId, entry.payload.path]), [['ws-c', '']])
-  if (stateOf().nodes[srcKey] !== undefined && stateOf().nodes[srcKey].expanded !== true) {
-    controller.toggleDirectory(srcKey)
-    await settle()
-  }
-  if (stateOf().nodes[deepKey] !== undefined && stateOf().nodes[deepKey].expanded !== true) {
-    controller.toggleDirectory(deepKey)
-    await settle()
-  }
-  assert.equal(stateOf().nodes[deepKey]?.expanded, true, '其他工作区的展开状态应保持')
-  controller.collapseWorkspaceTree({ workspaceId: 'ws-c' })
-  assert.equal(nodeC('').expanded, true)
+  controller.collapseAll()
+  assert.equal(nodeC('').expanded, false)
   assert.equal(nodeC('work').expanded, false)
-  assert.equal(nodeC('work/nested').expanded, false, '折叠全部子目录应覆盖已加载的深层目录')
-  assert.equal(stateOf().nodes[deepKey]?.expanded, true, '折叠当前工作区不应影响其他工作区')
+  assert.equal(nodeC('work/nested'), undefined, '刷新后深层目录缓存按需清空')
+  controller.toggleDirectory(fileKey('ws-c', 'work'))
+  await settle()
 
   // 回收站删除：非空/未保存提示、取消保留、确认后关闭受影响标签并局部刷新。
   controller.toggleDirectory(fileKey('ws-c', 'work/helpers'))
@@ -2958,7 +2999,7 @@ controller.clearSearchResults()
   assert.ok(nodeC('work/helpers/format.ts'), '应先加载待删除文件所在目录')
 
   // 保存中的文件不得重命名，避免旧标签 id 的保存响应无法回写。
-  manager.type(movedFormatId, 'saving before rename\n')
+  managerC.type(movedFormatId, 'saving before rename\n')
   let releaseRenameSave = null
   saveHold = { promise: new Promise(resolve => { releaseRenameSave = resolve }) }
   const saveBeforeRename = controller.saveTab(movedFormatId)
@@ -2980,7 +3021,7 @@ controller.clearSearchResults()
   assert.equal(stateOf().treeFocusRequest.relativePath, 'work/helpers/format.ts',
     '取消内联重命名应把焦点交还原文件行')
 
-  manager.type(movedFormatId, 'draft before delete\n')
+  managerC.type(movedFormatId, 'draft before delete\n')
   assert.equal(stateOf().files[movedFormatId].dirty, true)
   await controller.requestDeleteEntry(nodeC('work/helpers/format.ts'))
   assert.equal(stateOf().pendingDelete.kind, 'file')
@@ -3014,7 +3055,7 @@ controller.clearSearchResults()
   assert.equal(stateOf().pendingDelete, null)
   assert.equal(files.has(movedFormatId), false)
   assert.equal(stateOf().tabs.some(tab => tab.id === movedFormatId), false, '删除后应关闭受影响标签')
-  assert.equal(manager.getRawText(movedFormatId), null)
+  assert.equal(managerC.getRawText(movedFormatId), null)
   assert.equal(nodeC('work/helpers/format.ts'), undefined)
   assert.equal(stateOf().treeFocusRequest.relativePath, 'work/helpers', '删除成功后应聚焦父文件夹行')
   assert.ok(stateOf().toasts.at(-1)?.text.includes('回收站'))
@@ -3238,6 +3279,7 @@ fakeRequire2.async = async specifier => {
 }
 const plugin2 = shellChunk2.factory(fakeRequire2)
 const registrations2 = []
+const rightTabRegistrations2 = []
 let activeDictionary2 = zhDictionary
 plugin2.apply({
   effect(callback) { callback(); return () => {} },
@@ -3252,18 +3294,29 @@ plugin2.apply({
     },
     subscribe() { return () => {} },
   },
+  sidebarRightTabs: {
+    register(definition) { rightTabRegistrations2.push(definition); return () => {} },
+  },
+  uiSession: fakeCtx.uiSession,
+  sessions: fakeCtx.sessions,
+  conversation: fakeCtx.conversation,
   slots: {
     inject(_name, callback) { callback(); return () => {} },
     register(options, Component) { registrations2.push({ options, Component }); return () => {} },
   },
 })
-const main2 = registrations2.find(item => item.options.name === 'main')
+const main2 = registrations2.find(item => item.options.name === 'sidebar.right.pane.tab')
 const face2 = main2.options.inject()
 const panelRuntime2 = await face2.codekitLoader.ensure()
 const controller2 = panelRuntime2.controller
-const renderCodekit2 = () => panelRuntime2.CodekitPanel({ codekit: controller2, codekitLocale: face2.codekitLoader.locale })
+const renderCodekit2 = () => {
+  const out = panelRuntime2.CodekitPanel({ codekit: controller2, codekitLocale: face2.codekitLoader.locale })
+  return typeof out?.type === 'function' ? out.type({ ...out.props, children: out.children }) : out
+}
 const stateOf2 = controller2.getState
+activeSessionWorkspaceId = 'ws-a'
 await controller2.boot()
+assert.equal(stateOf2().workspace.id, 'ws-a')
 await controller2.openFile(indexNode)
 const manager2 = controller2.getEditorManager()
 assert.equal(manager2.locale, 'zh', '应按 DSH LocaleSnapshot.active 初始化编辑器语言')
@@ -3543,7 +3596,7 @@ paletteTree = beginPaletteRender()
 flushPaletteEffects()
 paletteTree = beginPaletteRender()
 flushPaletteEffects()
-assert.ok(textOf(paletteTree).includes('Alpha / README.md'), '空输入应渲染 MRU 结果与工作区路径')
+assert.ok(textOf(paletteTree).includes('README.md'), '空输入应渲染当前工作区 MRU 结果')
 assert.ok(paletteClass(paletteTree, 'dck-quick-result-badge').length > 0, 'MRU 结果应带 recently opened 标记')
 assert.ok(textOf(paletteTree).includes('索引就绪'), '页脚应显示索引状态')
 assert.ok(paletteClass(paletteTree, 'dck-quick-result').length <= 50, 'UI 只渲染最多 50 条')
@@ -4203,7 +4256,6 @@ assert.equal((docKeyListeners.get('keydown:true') ?? []).length, replaceDialogKe
   assert.equal(stateOf2().search.scopePathPrefix, 'work-renamed/', '文件夹重命名后应同步搜索范围前缀')
   await controller2.requestDeleteEntry({ workspaceId: 'ws-c', path: 'work-renamed', name: 'work-renamed', kind: 'folder' })
   await controller2.confirmDelete()
-  assert.equal(stateOf2().search.scopeWorkspaceId, null, '删除搜索范围目录后应清空 scopeWorkspaceId')
   assert.equal(stateOf2().search.scopePathPrefix, '', '删除搜索范围目录后应清空 scopePathPrefix')
 }
 
@@ -4384,5 +4436,214 @@ assert.equal((docKeyListeners.get('keydown:true') ?? []).length, replaceDialogKe
 
 controller2.dispose()
 assert.equal(fakeTerminalCloses.includes('term-1'), true, 'dispose() 必须关闭残留终端会话')
+
+// ------------------------------------------------------------ 右侧分屏单活租约、场景 A/B/C/D、引用到对话与窄分屏抽屉
+
+// 1. Keep-Alive SingleActiveCoordinator：模拟两个同时挂载的右侧分屏实例，仅可见前台持有运行权
+{
+  const savedUiSession = currentUiSessionKey
+  const coordRegs = []
+  const tabDefs = []
+  const coordFakeCtx = {
+    ...fakeCtx,
+    effect(cb) { cb(); return () => {} },
+    sidebarRightTabs: { register(def) { tabDefs.push(def); return () => {} } },
+    slots: {
+      inject(_name, cb) { cb(); return () => {} },
+      register(opts, Comp) { coordRegs.push({ opts, Comp }); return () => {} },
+    },
+  }
+  const coordPlugin = shellChunk2.factory(fakeRequire2)
+  coordPlugin.apply(coordFakeCtx)
+  assert.equal(tabDefs.length, 1)
+  assert.equal(tabDefs[0].keepMounted, false)
+  const rightSlot = coordRegs.find(item => item.opts.name === 'sidebar.right.pane.tab')
+  assert.ok(rightSlot)
+  const coordFace = rightSlot.opts.inject()
+  const coord = coordFace.codekitCoordinator
+  const TabComp = rightSlot.Comp
+  setUiSession('chat-1')
+  const mid1 = coord.nextMountId()
+  const mid2 = coord.nextMountId()
+  coord.registerMount(mid1, 'chat-1', true)
+  coord.registerMount(mid2, 'chat-b', false)
+  assert.equal(coord.getSnapshot().ownerMountId, mid1, '仅可见前台实例应持有唯一运行权')
+  assert.equal(coord.getSnapshot().activeChatId, 'chat-1')
+  // 非持有者（Keep-Alive 隐藏页）渲染必须返回 null
+  let tempSeq = 0
+  const prevUseMemo = fakeReact.useMemo
+  const prevUseState = fakeReact.useState
+  fakeReact.useMemo = () => mid2
+  fakeReact.useState = init => [typeof init === 'function' ? init() : init, () => {}]
+  const hiddenRender = TabComp({
+    codekitLoader: coordFace.codekitLoader,
+    codekitCoordinator: coord,
+    sessionId: 'chat-b',
+    useTabInfo: sel => sel({ tab: { sessionId: 'chat-b', visible: false } }),
+  })
+  fakeReact.useMemo = prevUseMemo
+  fakeReact.useState = prevUseState
+  assert.equal(hiddenRender, null, '非持有者/隐藏的 Keep-Alive 分屏必须返回 null')
+  // 切换前台会话与可见性后，运行权平滑转移到 mid2
+  coord.registerMount(mid1, 'chat-1', false)
+  coord.registerMount(mid2, 'chat-b', true)
+  setUiSession('chat-b')
+  assert.equal(coord.getSnapshot().ownerMountId, mid2)
+  assert.equal(coord.getSnapshot().activeChatId, 'chat-b')
+  assert.equal(coord.getSnapshot().workspacePath, 'D:/work/beta')
+  coord.unregisterMount(mid1)
+  coord.unregisterMount(mid2)
+  assert.equal(coord.getSnapshot().ownerMountId, null)
+  setUiSession(savedUiSession)
+  void tempSeq
+}
+
+// 2. 控制器场景 A / B / C / D + 引用到对话 + 窄分屏抽屉
+{
+  const lcRt = await face2.codekitLoader.ensure()
+  const lcPanel = lcRt.controller
+  // 重新构造干净控制器，避免与已 dispose 的 controller2 共享状态
+  const lc = panelModule.createPanelRuntime({
+    React: fakeReact,
+    primitives: null,
+    requireAsync: fakeRequire2.async,
+    locale: fakeCtx.locale,
+    notify: null,
+    insertChatReference(cid, it) {
+      lastAddedReferences.push({ chatId: cid, items: [it] })
+      focusInputCalls += 1
+      return true
+    },
+  })
+  const ctrl = lc.controller
+  const st = ctrl.getState
+
+  // 初始水合到 ws-a (chat-1)
+  activeSessionWorkspaceId = 'ws-a'
+  ctrl.syncContext({ visible: true, chatId: 'chat-1', workspacePath: 'D:/work/alpha' })
+  await settle()
+  await settle()
+  assert.equal(st().bound, true)
+  assert.equal(st().workspace.id, 'ws-a')
+  assert.equal(st().activeChatId, 'chat-1')
+
+  // 打开并修改文件
+  const alphaIdx = { kind: 'file', workspaceId: 'ws-a', path: 'src/index.js', name: 'index.js' }
+  await ctrl.openFile(alphaIdx)
+  const mgrA = ctrl.getEditorManager()
+  mgrA.type(fileKey('ws-a', 'src/index.js'), 'export const dirtyDraft = 999\n')
+  assert.equal(st().files[fileKey('ws-a', 'src/index.js')].dirty, true)
+
+  // 场景 A：同工作区切对话 chat-1 -> chat-2（零请求、零重建、仅更新 activeChatId）
+  const callsBeforeA = calls.length
+  ctrl.syncContext({ visible: true, chatId: 'chat-2', workspacePath: 'D:/work/alpha' })
+  await settle()
+  assert.equal(calls.length, callsBeforeA, '场景 A 同工作区切对话不得发出任何请求')
+  assert.equal(ctrl.getEditorManager(), mgrA, '场景 A 不得重建编辑器管理器')
+  assert.equal(st().activeChatId, 'chat-2')
+  assert.equal(st().files[fileKey('ws-a', 'src/index.js')].dirty, true)
+
+  // 引用到对话：含普通路径、带空格路径（行号在引号外）、带空格文件夹、编辑器选区/无选区
+  lastAddedReferences = []
+  focusInputCalls = 0
+  submitInputCalls = 0
+  assert.equal(await ctrl.addToChat({ relativePath: 'src/index.js', kind: 'file', fromLine: 12, toLine: 38 }), true)
+  assert.equal(lastAddedReferences.at(-1).chatId, 'chat-2', '引用必须定向注入当前 activeChatId')
+  assert.equal(lastAddedReferences.at(-1).items[0].ref, '@src/index.js:12-38')
+  assert.equal(await ctrl.addToChat({ relativePath: 'dir name\\file.php', kind: 'file', fromLine: 12, toLine: 38 }), true)
+  assert.equal(lastAddedReferences.at(-1).items[0].ref, '@"dir name/file.php":12-38', '含空格路径行号必须在引号外')
+  assert.equal(await ctrl.addToChat({ relativePath: 'dir name', kind: 'folder' }), true)
+  assert.equal(lastAddedReferences.at(-1).items[0].ref, '@"dir name/"')
+  // 编辑器选区与右键菜单
+  mgrA.getSelectionLineRange = () => ({ hasSelection: true, fromLine: 5, toLine: 9 })
+  ctrl.openEditorContextMenu(fileKey('ws-a', 'src/index.js'), { x: 100, y: 100 })
+  assert.equal(st().editorContextMenu.hasSelection, true)
+  assert.equal(st().editorContextMenu.fromLine, 5)
+  assert.equal(st().editorContextMenu.toLine, 9)
+  assert.equal(await ctrl.addActiveEditorToChat(), true)
+  assert.equal(lastAddedReferences.at(-1).items[0].ref, '@src/index.js:5-9')
+  mgrA.getSelectionLineRange = () => ({ hasSelection: false, fromLine: 1, toLine: 1 })
+  assert.equal(await ctrl.addActiveEditorToChat(), true)
+  assert.equal(lastAddedReferences.at(-1).items[0].ref, '@src/index.js')
+  assert.ok(focusInputCalls >= 5, '引用注入后应聚焦对话输入框')
+  assert.equal(submitInputCalls, 0, '引用注入绝不能自动发送消息')
+
+  // 窄分屏抽屉模式（< 680px）
+  ctrl.setNarrowMode(true)
+  assert.equal(st().narrowMode, true)
+  if (!st().sidebarVisible) ctrl.toggleSidebar()
+  const narrowOut = lc.CodekitPanel({ codekit: ctrl, codekitLocale: fakeCtx.locale })
+  const narrowTree = typeof narrowOut?.type === 'function' ? narrowOut.type({ ...narrowOut.props, children: narrowOut.children }) : narrowOut
+  const narrowEls = []
+  walk(narrowTree, item => narrowEls.push(item))
+  assert.ok(narrowEls.some(item => hasPaneClass(item, 'dck-narrow')))
+  assert.ok(narrowEls.some(item => hasPaneClass(item, 'dck-sidebar-drawer')))
+  assert.ok(narrowEls.some(item => hasPaneClass(item, 'dck-drawer-backdrop')))
+  ctrl.closeNarrowDrawer()
+  assert.equal(st().sidebarVisible, false, '窄屏关闭抽屉后应隐藏内部侧栏')
+  ctrl.setNarrowMode(false)
+
+  // 场景 B：切换工作区 ws-a -> ws-b -> ws-a（逐出索引、销毁旧编辑器、保留脏草稿）
+  const evictBeforeB = evictPathIndexCalls
+  ctrl.syncContext({ visible: true, chatId: 'chat-b', workspacePath: 'D:/work/beta' })
+  await settle()
+  await settle()
+  assert.ok(evictPathIndexCalls > evictBeforeB, '切换工作区应调用 evictPathIndex')
+  assert.equal(st().workspace.id, 'ws-b')
+  assert.equal(st().activeChatId, 'chat-b')
+  assert.notEqual(ctrl.getEditorManager(), mgrA, '旧工作区编辑器必须销毁释放')
+  // 切回 ws-a，脏草稿应完整恢复且保持 dirty: true
+  ctrl.syncContext({ visible: true, chatId: 'chat-1', workspacePath: 'D:/work/alpha' })
+  await settle()
+  await settle()
+  await settle()
+  assert.equal(st().workspace.id, 'ws-a')
+  assert.equal(st().tabs.some(tab => tab.id === fileKey('ws-a', 'src/index.js')), true, '切回工作区应恢复打开的标签')
+  assert.equal(st().files[fileKey('ws-a', 'src/index.js')].dirty, true, '切回工作区应保留未保存标记')
+  assert.equal(ctrl.getEditorManager().getText(fileKey('ws-a', 'src/index.js')), 'export const dirtyDraft = 999\n', '切回工作区应无损恢复脏草稿内容')
+
+  // 场景 D：隐藏分屏 -> 休眠 sleepNow（释放编辑器但保留同工作区终端与脏草稿）-> 唤醒
+  await ctrl.toggleTerminal()
+  await settle()
+  const termCountBeforeSleep = st().terminal.sessions.length
+  assert.equal(termCountBeforeSleep, 1)
+  ctrl.syncContext({ visible: false, chatId: 'chat-1', workspacePath: 'D:/work/alpha' })
+  assert.equal(st().visible, false)
+  ctrl.sleepNow()
+  assert.equal(st().sleeping, true)
+  assert.equal(ctrl.getEditorManager(), null, '休眠后必须释放编辑器实例')
+  assert.equal(st().terminal.sessions.length, 1, '同工作区休眠应保留终端会话')
+  ctrl.syncContext({ visible: true, chatId: 'chat-1', workspacePath: 'D:/work/alpha' })
+  await settle()
+  await settle()
+  await settle()
+  assert.equal(st().visible, true)
+  assert.equal(st().sleeping, false)
+  assert.equal(st().files[fileKey('ws-a', 'src/index.js')].dirty, true, '唤醒后脏草稿仍应保留')
+
+  // 场景 C：切换到无工作区对话（静态空态、零 ActiveCodekitPanel、零全局监听器）
+  const winAddListeners = []
+  const origWinAdd = fakeWindow.addEventListener
+  const origDocAdd = fakeDocument.addEventListener
+  const docAddListeners = []
+  fakeWindow.addEventListener = (...args) => { winAddListeners.push(args[0]); return origWinAdd(...args) }
+  fakeDocument.addEventListener = (...args) => { docAddListeners.push(args[0]); return origDocAdd(...args) }
+  ctrl.syncContext({ visible: true, chatId: 'chat-none', workspacePath: null })
+  await settle()
+  assert.equal(st().bound, false)
+  assert.equal(st().workspace, null)
+  assert.equal(ctrl.getEditorManager(), null, '无工作区必须释放编辑器')
+  assert.equal(st().terminal.sessions.length, 0, '无工作区必须清理终端会话')
+  const unboundOut = lc.CodekitPanel({ codekit: ctrl, codekitLocale: fakeCtx.locale })
+  assert.equal(unboundOut.type, 'div', '场景 C 外层门控必须直接返回静态 div，绝不挂载 ActiveCodekitPanel')
+  assert.ok(hasPaneClass(unboundOut, 'dck-unbound'))
+  assert.equal(winAddListeners.length, 0, '场景 C 不得注册 window 监听')
+  assert.equal(docAddListeners.length, 0, '场景 C 不得注册 document 监听')
+  fakeWindow.addEventListener = origWinAdd
+  fakeDocument.addEventListener = origDocAdd
+
+  lc.dispose()
+  void lcPanel
+}
 
 console.log('client: 全部断言通过')

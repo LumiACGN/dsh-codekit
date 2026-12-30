@@ -34,10 +34,9 @@ import {
   replaceAllInText,
   replaceMatchesInText,
   replaceSingleInText,
-  workspaceMatchesFilters,
 } from './search-core.js'
 import { normalizeIgnoredDirectories } from './tree.js'
-import { listRegisteredWorkspaces } from './workspaces.js'
+import { requireScopedWorkspace, resolveSessionWorkspace } from './workspaces.js'
 
 export const DEFAULT_SEARCH_MAX_RESULTS = 2000
 export const DEFAULT_SEARCH_MAX_FILE_BYTES = 2 * 1024 * 1024
@@ -138,9 +137,12 @@ export function createSearchService(ctx, options = {}) {
       throw new CodekitError(`正则表达式无效：${error instanceof Error ? error.message : String(error)}`, 'invalid-query', 400)
     }
     const filters = parseSearchFilters(input.include, input.exclude)
+    const sessionId = typeof input.sessionId === 'string' && input.sessionId.trim().length > 0
+      ? input.sessionId.trim()
+      : null
     const scopeWorkspaceId = typeof input.scopeWorkspaceId === 'string' && input.scopeWorkspaceId.trim().length > 0
       ? input.scopeWorkspaceId.trim()
-      : null
+      : (typeof input.workspaceId === 'string' && input.workspaceId.trim().length > 0 ? input.workspaceId.trim() : null)
     let scopeDir = ''
     if (typeof input.scopePathPrefix === 'string' && input.scopePathPrefix.trim().length > 0) {
       let cleaned = input.scopePathPrefix.replace(/\\/gu, '/')
@@ -172,6 +174,7 @@ export function createSearchService(ctx, options = {}) {
       include: typeof input.include === 'string' ? input.include : '',
       exclude: typeof input.exclude === 'string' ? input.exclude : '',
       filters,
+      sessionId,
       scopeWorkspaceId,
       scopeDir,
       scopePathPrefix,
@@ -581,9 +584,11 @@ export function createSearchService(ctx, options = {}) {
     let usedRg = false
     let usedNode = false
     let activeIterator = null
-    const workspaces = listRegisteredWorkspaces(ctx).filter(workspace =>
-      workspaceMatchesFilters(workspace.id, workspace.title, prepared.filters)
-      && (prepared.scopeWorkspaceId === null || workspace.id === prepared.scopeWorkspaceId))
+    const singleWorkspace = await resolveSessionWorkspace(ctx, {
+      sessionId: prepared.sessionId,
+      workspaceId: prepared.scopeWorkspaceId,
+    })
+    const workspaces = singleWorkspace !== null ? [singleWorkspace] : []
     try {
       if (prepared.maxResults > 0) {
         for (const workspace of workspaces) {
@@ -650,15 +655,6 @@ export function createSearchService(ctx, options = {}) {
     }
   }
 
-  function requireWorkspace(workspaceId) {
-    if (typeof workspaceId !== 'string' || workspaceId.length === 0) {
-      throw new CodekitError('缺少工作区标识', 'workspace-required', 400)
-    }
-    const workspace = listRegisteredWorkspaces(ctx).find(item => item.id === workspaceId)
-    if (workspace === undefined) throw new CodekitError('工作区不存在或已移除', 'workspace-not-found', 404)
-    return workspace
-  }
-
   async function resolveFile(workspace, relativePath) {
     const root = await fsImpl.realpath(workspace.path).catch(error => {
       if (error?.code === 'ENOENT') throw new CodekitError('工作区目录不可用', 'workspace-unavailable', 404)
@@ -672,7 +668,10 @@ export function createSearchService(ctx, options = {}) {
   }
 
   async function replaceOneFile(prepared, file) {
-    const workspace = requireWorkspace(file.workspaceId)
+    const workspace = await requireScopedWorkspace(ctx, {
+      sessionId: prepared.sessionId,
+      workspaceId: file.workspaceId ?? prepared.scopeWorkspaceId,
+    })
     const { target, normalized } = await resolveFile(workspace, file.relativePath)
     if (BINARY_EXTENSIONS.has(path.extname(normalized).toLowerCase())) {
       return { workspaceId: workspace.id, relativePath: file.relativePath, changed: false, replacements: 0, reason: 'binary' }

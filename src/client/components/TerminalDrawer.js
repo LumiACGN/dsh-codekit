@@ -113,22 +113,12 @@ export function createTerminalDrawer(React, { Icons, PortalMenu }) {
     }
 
     const menuItems = []
-    for (const workspace of state.workspaces ?? []) {
+    for (const shell of terminal.shells ?? []) {
       menuItems.push({
-        id: `ws:${workspace.id}`,
-        label: workspace.title,
-        icon: Icons.explorer(13),
+        id: `shell:${shell.id}`,
+        label: `${shell.label}${terminal.selectedShell === shell.id ? ' ✓' : ''}`,
+        icon: Icons.terminal(13),
       })
-    }
-    if ((terminal.shells ?? []).length > 1) {
-      menuItems.push({ type: 'separator', id: 'sep-shells' })
-      for (const shell of terminal.shells) {
-        menuItems.push({
-          id: `shell:${shell.id}`,
-          label: `${shell.label}${terminal.selectedShell === shell.id ? ' ✓' : ''}`,
-          icon: Icons.terminal(13),
-        })
-      }
     }
 
     const activeSession = sessions.find(item => item.sessionId === terminal.activeSessionId) ?? null
@@ -277,9 +267,7 @@ export function createTerminalDrawer(React, { Icons, PortalMenu }) {
           anchorPoint: { x: newMenu.x, y: newMenu.y },
           onSelect: id => {
             setNewMenu(null)
-            if (id.startsWith('ws:')) {
-              void controller.createTerminalSession({ workspaceId: id.slice(3), relativePath: '' })
-            } else if (id.startsWith('shell:')) {
+            if (id.startsWith('shell:')) {
               const shellId = id.slice(6)
               controller.setTerminalShell(shellId)
               void controller.createTerminalSession({ shell: shellId })

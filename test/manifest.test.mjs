@@ -37,6 +37,10 @@ assert.equal(Object.keys(manifest.devDependencies).some(name => /monaco/i.test(n
 assert.deepEqual(manifest.dsh?.client?.external, ['@deepseek-ai/dsh-client-ui-primitives/client'])
 assert.equal(manifest.dsh?.client?.platform, 'web')
 assert.equal(manifest.dsh?.client?.immediately, true)
+assert.ok(manifest.dsh?.client?.inject?.includes('@deepseek-ai/dsh-client-ui-sidebar-right'))
+assert.ok(manifest.dsh?.client?.inject?.includes('@deepseek-ai/dsh-client-ui-session'))
+assert.ok(manifest.dsh?.client?.inject?.includes('@deepseek-ai/dsh-client-ui-conversation'))
+assert.equal(manifest.dsh?.client?.inject?.includes('@deepseek-ai/dsh-client-ui-sidebar'), false, '不应再注入左侧全局导航入口包')
 assert.ok(manifest.dsh?.client?.inject?.includes('@deepseek-ai/dsh-client-ui-slots'))
 assert.equal(manifest.dsh?.bundle?.patch, './cordis.patch.yml')
 assert.equal(manifest.exports['.'], './index.js')
@@ -113,6 +117,9 @@ for (const forbidden of ['<script', '<style', '<image', '<foreignObject', '<text
 
 const clientSource = await fs.readFile(path.join(packageRoot, 'client.js'), 'utf8')
 assert.match(clientSource, /id:\s*'@lumiacgn\/dsh-codekit'/u)
+assert.ok(clientSource.includes('sidebarRightTabs.register'), '应注册到对话右侧分屏工具列表')
+assert.ok(clientSource.includes('sidebar.right.pane.tab'), '应注册右侧分屏 tab 内容槽位')
+assert.equal(clientSource.includes('sidebar.panellist'), false, '必须移除左侧全局导航入口')
 assert.ok(clientSource.includes("require('@deepseek-ai/dsh-client-ui-primitives/client')"))
 assert.equal(
   (clientSource.match(/require\('@deepseek-ai\/[^']+'\)/gu) ?? []).every(value => value === "require('@deepseek-ai/dsh-client-ui-primitives/client')"),

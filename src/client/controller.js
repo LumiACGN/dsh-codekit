@@ -5,6 +5,15 @@
  */
 
 import { apiStreamRequest } from './api.js'
+import { formatChatReference } from './chat-reference.js'
+import {
+  SLEEP_IDLE_MS,
+  WORKSPACE_SNAPSHOT_LRU_LIMIT,
+  classifyLifecycleTransition,
+  createDirtyDraftStore,
+  createWorkspaceSnapshotLru,
+  normalizeWorkspaceKey,
+} from './workspace-lifecycle.js'
 import {
   BLAME_DEBOUNCE_MS,
   BLAME_HOVER_DELAY_MS,
@@ -25,7 +34,6 @@ import {
   SEARCH_FLUSH_MS,
   SEARCH_RESULT_LIMIT,
   SIDEBAR_DEFAULT,
-  TREE_CONCURRENCY,
   absoluteNodePath,
   baseNameOf,
   clampSidebarWidth,
@@ -39,7 +47,6 @@ import {
   normalizeEditorPreference,
   parentPathOf,
   readRecentFiles,
-  runPool,
   storageGet,
   storageSet,
   validateInlineName,
@@ -53,7 +60,7 @@ function makeRootNode(workspace) {
     name: workspace.title,
     path: '',
     kind: 'workspace',
-    depth: 0,
+    depth: -1,
     ignored: false,
     children: null,
     expanded: true,
@@ -81,13 +88,11 @@ function pruneHiddenIgnored(nodes) {
   return next
 }
 
-function pruneReachableNodes(nodes, workspaces) {
+function pruneReachableNodes(nodes, workspace) {
+  if (!workspace?.id) return {}
   const next = {}
-  const stack = []
-  for (const workspace of workspaces) {
-    const key = nodeKey(workspace.id, '')
-    if (nodes[key] !== undefined) stack.push(key)
-  }
+  const rootKey = nodeKey(workspace.id, '')
+  const stack = nodes[rootKey] !== undefined ? [rootKey] : []
   while (stack.length > 0) {
     const key = stack.pop()
     if (next[key] !== undefined) continue
@@ -157,12 +162,14 @@ function remapNodesForRename(nodes, workspaceId, oldPath, newPath) {
  * }} deps 依赖注入。
  */
 export function createController({
-  request,
-  streamSearch = apiStreamRequest,
+  request: rawRequest,
+  streamSearch: rawStreamSearch = apiStreamRequest,
   requireAsync,
   t,
   initialLocale = 'zh',
   notify = null,
+  insertChatReference = null,
+  sleepIdleMs = SLEEP_IDLE_MS,
 }) {
   const storedWidth = storageGet(PREF_WIDTH)
   const storedIgnored = storageGet(PREF_SHOW_IGNORED)
@@ -173,7 +180,12 @@ export function createController({
   const storedTerminalHeight = storageGet(PREF_TERMINAL_HEIGHT)
 
   const store = createStore({
-    workspaces: [],
+    activeChatId: null,
+    workspace: null,
+    bound: false,
+    visible: true,
+    sleeping: false,
+    narrowMode: false,
     nodes: {},
     tabs: [],
     activeTabId: null,
@@ -214,7 +226,6 @@ export function createController({
       useIgnore: true,
       include: '',
       exclude: '',
-      scopeWorkspaceId: null,
       scopePathPrefix: '',
       status: 'idle',
       groups: [],
@@ -226,7 +237,6 @@ export function createController({
       warnings: [],
       tool: null,
       tookMs: null,
-      collapsedWorkspaces: {},
       collapsedFiles: {},
       replacing: false,
       confirmReplaceAll: null,
@@ -234,6 +244,8 @@ export function createController({
       focusTick: 0,
     },
     contextMenu: null,
+    editorContextMenu: null,
+    selectionCapsule: null,
     inlineEdit: null,
     pendingDelete: null,
     toasts: [],
@@ -263,6 +275,30 @@ export function createController({
       activeSessionId: null,
     },
   })
+
+  const request = (action, payload = {}, options = undefined) => {
+    const cur = store.getState()
+    const body = payload !== null && typeof payload === 'object' ? { ...payload } : {}
+    if (cur.activeChatId && body.sessionId === undefined) body.sessionId = cur.activeChatId
+    if (cur.workspace?.id && body.workspaceId === undefined) body.workspaceId = cur.workspace.id
+    return rawRequest(action, body, options)
+  }
+
+  const streamSearch = (action, payload = {}, options = undefined) => {
+    const cur = store.getState()
+    const body = payload !== null && typeof payload === 'object' ? { ...payload } : {}
+    if (cur.activeChatId && body.sessionId === undefined) body.sessionId = cur.activeChatId
+    if (cur.workspace?.id && body.workspaceId === undefined) body.workspaceId = cur.workspace.id
+    return rawStreamSearch(action, body, options)
+  }
+
+  const snapshotLru = createWorkspaceSnapshotLru(WORKSPACE_SNAPSHOT_LRU_LIMIT)
+  const dirtyDrafts = createDirtyDraftStore()
+  const evictedCursors = new Map()
+  let activeWorkspaceKey = null
+  let sleepTimer = null
+  let lifecycleEpoch = 0
+  let syncContextCalled = false
 
   let booted = false
   let disposed = false
@@ -643,6 +679,94 @@ export function createController({
     }
   }
 
+  function handleSelectionChange(payload) {
+    if (disposed || payload === null || typeof payload !== 'object') return
+    if (payload.empty === true || payload.id !== store.getState().activeTabId) {
+      if (store.getState().selectionCapsule !== null) store.setState({ selectionCapsule: null })
+      return
+    }
+    const tab = store.getState().tabs.find(item => item.id === payload.id)
+    if (tab === undefined || tab.kind === 'history') {
+      if (store.getState().selectionCapsule !== null) store.setState({ selectionCapsule: null })
+      return
+    }
+    store.setState({
+      selectionCapsule: {
+        tabId: tab.id,
+        relativePath: tab.path,
+        fromLine: payload.fromLine,
+        toLine: payload.toLine,
+        rect: payload.rect,
+      },
+    })
+  }
+
+  function dismissSelectionCapsule() {
+    if (store.getState().selectionCapsule !== null) store.setState({ selectionCapsule: null })
+  }
+
+  function openEditorContextMenu(tabId, position) {
+    if (disposed) return
+    const tab = store.getState().tabs.find(item => item.id === tabId)
+    if (tab === undefined || tab.kind === 'history') return
+    const range = editorManager?.getSelectionLineRange?.(tabId) ?? { hasSelection: false, fromLine: 1, toLine: 1 }
+    store.setState({
+      contextMenu: null,
+      editorContextMenu: {
+        tabId,
+        workspaceId: tab.workspaceId,
+        relativePath: tab.path,
+        name: tab.name,
+        hasSelection: range.hasSelection === true,
+        fromLine: range.fromLine,
+        toLine: range.toLine,
+        x: Number(position?.x) || 0,
+        y: Number(position?.y) || 0,
+      },
+    })
+  }
+
+  function closeEditorContextMenu() {
+    if (store.getState().editorContextMenu !== null) store.setState({ editorContextMenu: null })
+  }
+
+  async function addToChat({ relativePath, kind = 'file', fromLine = null, toLine = null } = {}) {
+    if (disposed) return false
+    const formatted = formatChatReference({ relativePath, kind, fromLine, toLine })
+    if (formatted === null) return false
+    const chatId = store.getState().activeChatId
+    let inserted = false
+    if (typeof insertChatReference === 'function' && chatId) {
+      try {
+        inserted = insertChatReference(chatId, formatted) === true
+      } catch {
+        inserted = false
+      }
+    }
+    dismissSelectionCapsule()
+    closeEditorContextMenu()
+    closeTreeContextMenu()
+    if (inserted) {
+      flashFileNotice(t('chatRefAdded', { ref: formatted.ref }), 'success')
+      return true
+    }
+    await copyText(formatted.ref, t('chatRefCopiedFallback', { ref: formatted.ref }))
+    return false
+  }
+
+  function addActiveEditorToChat(explicitTabId = null) {
+    const state = store.getState()
+    const targetId = explicitTabId ?? state.activeTabId
+    if (!targetId) return Promise.resolve(false)
+    const tab = state.tabs.find(item => item.id === targetId)
+    if (tab === undefined || tab.kind === 'history') return Promise.resolve(false)
+    const range = editorManager?.getSelectionLineRange?.(targetId) ?? { hasSelection: false, fromLine: 1, toLine: 1 }
+    if (range.hasSelection) {
+      return addToChat({ relativePath: tab.path, kind: 'file', fromLine: range.fromLine, toLine: range.toLine })
+    }
+    return addToChat({ relativePath: tab.path, kind: 'file' })
+  }
+
   function ensureEditorManager(runtime) {
     if (editorManager !== null) return editorManager
     editorManager = runtime.createEditorWorkspace({
@@ -650,11 +774,20 @@ export function createController({
       getLocale: () => editorLocale,
       darkMode: editorDarkMode,
       onDirtyChange: (id, dirty) => {
+        const wsKey = activeWorkspaceKey
+        const tab = store.getState().tabs.find(item => item.id === id)
+        if (!dirty && wsKey && tab) dirtyDrafts.delete(wsKey, tab.path)
         patchFile(id, file => (file.dirty === dirty ? null : { dirty }))
       },
       onCursorLineChange: payload => handleCursorLineChange(payload),
       onBlameHover: payload => handleBlameHover(payload),
       onBlameHoverLeave: () => scheduleBlameHoverClose(),
+      onSelectionChange: payload => handleSelectionChange(payload),
+      onAddToChatShortcut: tabId => { void addActiveEditorToChat(tabId) },
+      onTabEvicted: (id, cursor) => {
+        evictedCursors.set(id, cursor)
+        patchFile(id, file => (file.dirty === true ? null : { editorReady: false, text: undefined, evicted: true }))
+      },
     })
     return editorManager
   }
@@ -1109,7 +1242,6 @@ export function createController({
           notice: null,
           tool: null,
           tookMs: null,
-          collapsedWorkspaces: {},
           collapsedFiles: {},
         },
       }))
@@ -1128,7 +1260,6 @@ export function createController({
         warnings: [],
         tool: null,
         tookMs: null,
-        collapsedWorkspaces: {},
         collapsedFiles: {},
         confirmReplaceAll: null,
       },
@@ -1148,7 +1279,6 @@ export function createController({
       include: search.include,
       exclude: search.exclude,
       useIgnore: search.useIgnore !== false,
-      scopeWorkspaceId: search.scopeWorkspaceId ?? null,
       scopePathPrefix: search.scopePathPrefix ?? '',
     }
   }
@@ -1161,9 +1291,11 @@ export function createController({
     searchAbort = abort
     const snapshot = store.getState()
     const search = snapshot.search
-    const scopeWorkspaceId = typeof search.scopeWorkspaceId === 'string' && search.scopeWorkspaceId.length > 0
-      ? search.scopeWorkspaceId
-      : null
+    const currentWorkspace = snapshot.workspace
+    if (currentWorkspace === null) {
+      searchAbort = null
+      return null
+    }
     const scopePathPrefix = typeof search.scopePathPrefix === 'string' ? search.scopePathPrefix : ''
     if (search.query.length === 0) {
       searchAbort = null
@@ -1207,36 +1339,8 @@ export function createController({
       return null
     }
     const filters = runtime.parseSearchFilters(search.include, search.exclude)
-    const workspaceOrder = new Map(snapshot.workspaces.map((workspace, index) => [workspace.id, index]))
-    const workspaceTitles = new Map(snapshot.workspaces.map(workspace => [workspace.id, workspace.title]))
-    const knownWorkspaceNames = new Set()
-    for (const workspace of snapshot.workspaces) {
-      knownWorkspaceNames.add(String(workspace.title).toLowerCase())
-      knownWorkspaceNames.add(String(workspace.id).toLowerCase())
-    }
-    const unknownWorkspaces = [
-      ...filters.workspaceNames,
-      ...(scopeWorkspaceId !== null && !knownWorkspaceNames.has(scopeWorkspaceId.toLowerCase()) ? [scopeWorkspaceId] : []),
-    ].filter(name => !knownWorkspaceNames.has(name.toLowerCase()))
-    if (unknownWorkspaces.length > 0) {
-      finish()
-      store.setState(prev => ({
-        search: {
-          ...prev.search,
-          status: 'error',
-          groups: [],
-          totalMatches: 0,
-          totalFiles: 0,
-          truncated: false,
-          error: t('searchUnknownWorkspace', { names: unknownWorkspaces.join('、') }),
-          notice: null,
-          warnings: [],
-          tool: null,
-          tookMs: null,
-        },
-      }))
-      return null
-    }
+    const workspaceOrder = new Map([[currentWorkspace.id, 0]])
+    const workspaceTitles = new Map([[currentWorkspace.id, currentWorkspace.title]])
     const workspaceMap = new Map()
     const uniqueFiles = new Set()
     let totalMatches = 0
@@ -1350,9 +1454,8 @@ export function createController({
     let localTruncated = false
     localLoop:
     for (const { tab, text } of openTexts) {
-      if (scopeWorkspaceId !== null && tab.workspaceId !== scopeWorkspaceId) continue
+      if (tab.workspaceId !== currentWorkspace.id) continue
       if (scopePathPrefix !== '' && !tab.path.startsWith(scopePathPrefix)) continue
-      if (!runtime.workspaceMatchesFilters(tab.workspaceId, workspaceTitles.get(tab.workspaceId) ?? tab.workspaceId, filters)) continue
       if (!runtime.pathMatchesFilters(tab.path, filters)) continue
       const lines = text.split(/\r\n|\n|\r/u)
       for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
@@ -1384,7 +1487,6 @@ export function createController({
       warnings: [],
       tool: null,
       tookMs: null,
-      collapsedWorkspaces: {},
       collapsedFiles: {},
     })
     if (localTruncated) {
@@ -1527,21 +1629,8 @@ export function createController({
         warnings: [],
         tool: null,
         tookMs: null,
-        collapsedWorkspaces: {},
         collapsedFiles: {},
         confirmReplaceAll: null,
-      },
-    }))
-  }
-
-  function toggleSearchWorkspace(workspaceId) {
-    store.setState(prev => ({
-      search: {
-        ...prev.search,
-        collapsedWorkspaces: {
-          ...prev.search.collapsedWorkspaces,
-          [workspaceId]: prev.search.collapsedWorkspaces[workspaceId] !== true,
-        },
       },
     }))
   }
@@ -1560,13 +1649,11 @@ export function createController({
 
   function setAllSearchCollapsed(collapsed) {
     store.setState(prev => {
-      const collapsedWorkspaces = {}
       const collapsedFiles = {}
       for (const group of prev.search.groups) {
-        collapsedWorkspaces[group.workspaceId] = collapsed
         for (const file of group.files) collapsedFiles[file.id] = collapsed
       }
-      return { search: { ...prev.search, collapsedWorkspaces, collapsedFiles } }
+      return { search: { ...prev.search, collapsedFiles } }
     })
   }
 
@@ -2138,8 +2225,8 @@ export function createController({
   // ------------------------------------------------------------ 文件树操作与右键菜单
 
   function openTreeContextMenu(node, position) {
-    if (disposed || node === null || typeof node !== 'object') return
-    const kind = node.kind === 'workspace' ? 'workspace' : (node.kind === 'file' ? 'file' : 'folder')
+    if (disposed || node === null || typeof node !== 'object' || node.kind === 'workspace') return
+    const kind = node.kind === 'file' ? 'file' : 'folder'
     store.setState({
       contextMenu: {
         workspaceId: node.workspaceId,
@@ -2311,7 +2398,7 @@ export function createController({
       }
       nodes[parentKey] = { ...parent, children: childKeys, loading: false, error: null }
       applied = true
-      return { nodes: pruneReachableNodes(nodes, prev.workspaces) }
+      return { nodes: pruneReachableNodes(nodes, prev.workspace) }
     })
     return applied
   }
@@ -2374,7 +2461,7 @@ export function createController({
         }),
       }))
       let scopePathPrefix = prev.search.scopePathPrefix
-      if (isFolder && prev.search.scopeWorkspaceId === workspaceId && scopePathPrefix !== '') {
+      if (isFolder && scopePathPrefix !== '') {
         const oldPrefix = `${oldPath}/`
         if (scopePathPrefix === oldPrefix || scopePathPrefix.startsWith(oldPrefix)) {
           scopePathPrefix = `${newPath}${scopePathPrefix.slice(oldPath.length)}`
@@ -2402,12 +2489,10 @@ export function createController({
           return !hit
         }),
       }))
-      let scopeWorkspaceId = prev.search.scopeWorkspaceId
       let scopePathPrefix = prev.search.scopePathPrefix
-      if (isFolder && scopeWorkspaceId === workspaceId && scopePathPrefix !== '') {
+      if (isFolder && scopePathPrefix !== '') {
         const prefix = `${relativePath}/`
         if (scopePathPrefix === prefix || scopePathPrefix.startsWith(prefix)) {
-          scopeWorkspaceId = null
           scopePathPrefix = ''
           changed = true
         }
@@ -2419,7 +2504,6 @@ export function createController({
           ...prev.search,
           ...totals,
           groups,
-          scopeWorkspaceId,
           scopePathPrefix,
           status: totals.totalMatches > 0 ? prev.search.status : 'done',
         },
@@ -2539,6 +2623,7 @@ export function createController({
     const nodes = remapNodesForRename(latest.nodes, workspaceId, oldPath, newPath)
     store.setState({ tabs, files, activeTabId, nodes, inlineEdit: null, contextMenu: null })
     requestTreeFocus(workspaceId, newPath)
+    if (activeWorkspaceKey) dirtyDrafts.rename(activeWorkspaceKey, oldPath, newPath, isFolder)
     updateRecentAfterRename(workspaceId, oldPath, newPath, isFolder)
     renameSearchPaths(workspaceId, oldPath, newPath, isFolder)
     for (const plan of plans) {
@@ -2708,6 +2793,7 @@ export function createController({
       if (disposed) return false
       const affected = new Set(liveStats.affectedTabIds)
       if (affected.size > 0) closeTabsNow(affected)
+      if (activeWorkspaceKey) dirtyDrafts.deleteUnder(activeWorkspaceKey, pending.relativePath, pending.kind === 'folder')
       removeRecentUnder(pending.workspaceId, pending.relativePath, pending.kind === 'folder')
       removeSearchPaths(pending.workspaceId, pending.relativePath, pending.kind === 'folder')
       store.setState(prev => {
@@ -2719,7 +2805,7 @@ export function createController({
           nodes[parentKey] = { ...parent, children: parent.children.filter(key => key !== targetKey) }
         }
         return {
-          nodes: pruneReachableNodes(nodes, prev.workspaces),
+          nodes: pruneReachableNodes(nodes, prev.workspace),
           pendingDelete: null,
           treeFocusRequest: {
             workspaceId: pending.workspaceId,
@@ -2788,8 +2874,8 @@ export function createController({
     const relativePath = target.path ?? target.relativePath ?? ''
     let text = relativePath
     if (absolute === true) {
-      const workspace = state.workspaces.find(item => item.id === workspaceId)
-      if (workspace === undefined) return false
+      const workspace = state.workspace
+      if (workspace === null) return false
       text = absoluteNodePath(workspace.path, relativePath)
     }
     return copyText(text, t('fileOpCopied'))
@@ -2903,7 +2989,6 @@ export function createController({
       search: {
         ...prev.search,
         include: '',
-        scopeWorkspaceId: target.workspaceId,
         scopePathPrefix,
       },
     }))
@@ -2913,39 +2998,29 @@ export function createController({
 
   function clearSearchScope() {
     const current = store.getState().search
-    if (current.replacing || (current.scopeWorkspaceId === null && current.scopePathPrefix === '')) return
+    if (current.replacing || current.scopePathPrefix === '') return
     store.setState(prev => ({
       search: {
         ...prev.search,
-        scopeWorkspaceId: null,
         scopePathPrefix: '',
       },
     }))
     scheduleSearch()
   }
 
-  async function refreshWorkspaceTree(target) {
-    if (disposed || target === null || typeof target !== 'object') return
-    closeTreeContextMenu()
-    const ok = await refreshDirectoryLocal(target.workspaceId, '')
-    if (!ok) flashFileNotice(t('folderLoadFailed'), 'error')
+  function closeNarrowDrawer() {
+    if (store.getState().narrowMode && store.getState().sidebarVisible) {
+      store.setState({ sidebarVisible: false })
+    }
   }
 
-  function collapseWorkspaceTree(target) {
-    if (disposed || target === null || typeof target !== 'object') return
-    closeTreeContextMenu()
-    store.setState(prev => {
-      let changed = false
-      const nodes = { ...prev.nodes }
-      for (const [key, node] of Object.entries(nodes)) {
-        if (node.workspaceId !== target.workspaceId) continue
-        if (node.kind === 'directory' && node.expanded) {
-          nodes[key] = { ...node, expanded: false }
-          changed = true
-        }
-      }
-      return changed ? { nodes } : {}
-    })
+  function setNarrowMode(narrow) {
+    const next = Boolean(narrow)
+    if (store.getState().narrowMode === next) return
+    store.setState(prev => ({
+      narrowMode: next,
+      ...(next ? { sidebarVisible: false } : {}),
+    }))
   }
 
   // ------------------------------------------------------------ 文件树与生命周期
@@ -3021,23 +3096,21 @@ export function createController({
     }
   }
 
-  async function loadRoots(workspaces, generation) {
-    await runPool(workspaces, TREE_CONCURRENCY, workspace => loadChildren(workspace.id, '', generation))
-  }
-
   function applyBootstrap(data) {
-    const rawWorkspaces = Array.isArray(data?.workspaces) ? data.workspaces : []
-    const workspaces = rawWorkspaces
-      .filter(item => item !== null && typeof item === 'object' && typeof item.id === 'string' && typeof item.path === 'string')
-      .map(item => ({
-        id: item.id,
-        title: typeof item.title === 'string' && item.title.length > 0 ? item.title : item.path,
-        path: item.path,
-      }))
+    const rawWs = data?.workspace
+    const workspace = rawWs !== null && typeof rawWs === 'object' && typeof rawWs.id === 'string' && typeof rawWs.path === 'string'
+      ? {
+        id: rawWs.id,
+        title: typeof rawWs.title === 'string' && rawWs.title.length > 0 ? rawWs.title : baseNameOf(rawWs.path.replace(/\\/gu, '/')) || rawWs.path,
+        path: rawWs.path,
+      }
+      : null
+    const bound = data?.bound !== false && workspace !== null
     const nodes = {}
-    for (const workspace of workspaces) {
+    if (bound && workspace !== null) {
       const root = makeRootNode(workspace)
       nodes[root.key] = root
+      activeWorkspaceKey = normalizeWorkspaceKey(workspace.path)
     }
     const numericLimit = Number(data?.maxFileBytes)
     const maxFileBytes = Number.isFinite(numericLimit) && numericLimit > 0 ? numericLimit : MAX_FILE_BYTES_FALLBACK
@@ -3047,7 +3120,9 @@ export function createController({
       ? data.ignoredDirectories.filter(item => typeof item === 'string')
       : []
     store.setState({
-      workspaces,
+      workspace: bound ? workspace : null,
+      bound,
+      sleeping: false,
       nodes,
       loading: false,
       booted: true,
@@ -3057,11 +3132,332 @@ export function createController({
       ignoredDirectories,
     })
     booted = true
-    return workspaces
+    return bound ? workspace : null
+  }
+
+  function clearSleepTimer() {
+    if (sleepTimer !== null) {
+      clearTimeout(sleepTimer)
+      sleepTimer = null
+    }
+  }
+
+  function captureSnapshotAndDrafts() {
+    const wsKey = activeWorkspaceKey
+    if (!wsKey) return
+    const state = store.getState()
+    const expandedPaths = []
+    for (const node of Object.values(state.nodes)) {
+      if (node.kind === 'directory' && node.expanded && node.path !== '') {
+        expandedPaths.push(node.path)
+      }
+    }
+    const openTabPaths = []
+    const cursors = {}
+    let activeTabPath = null
+    for (const tab of state.tabs) {
+      if ((tab.kind ?? 'file') !== 'file') continue
+      openTabPaths.push(tab.path)
+      if (tab.id === state.activeTabId) activeTabPath = tab.path
+      const evicted = evictedCursors.get(tab.id)
+      const livePos = editorManager?.getCursorPosition?.(tab.id)
+      if (livePos) cursors[tab.path] = livePos
+      else if (evicted) cursors[tab.path] = evicted
+      const file = state.files[tab.id]
+      if (file?.dirty === true && file.editorReady === true && editorManager !== null) {
+        const rawText = editorManager.getRawText?.(tab.id)
+        if (typeof rawText === 'string') {
+          dirtyDrafts.set(wsKey, tab.path, { text: rawText, mtimeMs: file.mtimeMs ?? 0 })
+        }
+      }
+    }
+    snapshotLru.set(wsKey, {
+      expandedPaths,
+      openTabPaths,
+      activeTabPath,
+      cursors,
+      searchQuery: state.search.query ?? '',
+    })
+  }
+
+  function abortInFlightBackgroundWork() {
+    cancelPendingBlame()
+    dismissBlameHover()
+    dismissSelectionCapsule()
+    closeEditorContextMenu()
+    closeTreeContextMenu()
+    cancelActiveSearch()
+    treeEpoch += 1
+    if (treeAbort !== null) {
+      treeAbort.abort()
+      treeAbort = null
+    }
+    for (const abort of fileAborts.values()) abort.abort()
+    fileAborts.clear()
+    for (const abort of historyAborts.values()) abort.abort()
+    historyAborts.clear()
+    for (const abort of historyDiffAborts.values()) abort.abort()
+    historyDiffAborts.clear()
+    if (pathIndexTimer !== null) {
+      clearTimeout(pathIndexTimer)
+      pathIndexTimer = null
+    }
+    pathIndexEpoch += 1
+    pathIndexPromise = null
+    releasePathIndexRequested = false
+  }
+
+  function teardownWorkspaceResources({ keepTerminals = false, clearWorkspace = false } = {}) {
+    abortInFlightBackgroundWork()
+    if (editorManager !== null) {
+      editorManager.dispose()
+      editorManager = null
+    }
+    editorOwners.clear()
+    fileSequences.clear()
+    pendingRevealLines.clear()
+    pendingEditorFocus.clear()
+    pendingSearchMatches.clear()
+    ignoredSearchMatchIds.clear()
+    ignoredSearchFileIds.clear()
+    blameCache.clear()
+    nonGitDirs.clear()
+    lastCursorByTab.clear()
+    evictedCursors.clear()
+    void Promise.resolve(rawRequest('evictPathIndex', {})).catch(() => {})
+    if (!keepTerminals) {
+      for (const abort of terminalStreams.values()) abort.abort()
+      terminalStreams.clear()
+      terminalPendingWrites.clear()
+      terminalInputQueues.clear()
+      for (const instance of terminalInstances.values()) {
+        try { instance.dispose?.() } catch { /* ignore */ }
+      }
+      terminalInstances.clear()
+      const sessions = store.getState().terminal.sessions
+      for (const session of sessions) {
+        void Promise.resolve(rawRequest('terminalClose', { sessionId: session.sessionId })).catch(() => {})
+      }
+    }
+    store.setState(prev => ({
+      ...(clearWorkspace ? { workspace: null, bound: false, booted: true, loading: false, error: null } : {}),
+      sleeping: !clearWorkspace,
+      nodes: clearWorkspace ? {} : {},
+      tabs: [],
+      activeTabId: null,
+      files: {},
+      historyTabs: {},
+      blameHover: null,
+      gitAction: null,
+      selectionCapsule: null,
+      editorContextMenu: null,
+      contextMenu: null,
+      inlineEdit: null,
+      pendingClose: null,
+      pendingDelete: null,
+      ...(keepTerminals ? {} : {
+        terminal: {
+          ...prev.terminal,
+          open: false,
+          sessions: [],
+          activeSessionId: null,
+        },
+      }),
+      pathIndex: {
+        ...prev.pathIndex,
+        status: 'idle',
+        files: [],
+        revision: 0,
+        building: false,
+        total: 0,
+        truncatedWorkspaces: [],
+        workspaceErrors: [],
+        error: null,
+        cacheError: null,
+      },
+      search: {
+        ...prev.search,
+        status: 'idle',
+        groups: [],
+        totalMatches: 0,
+        totalFiles: 0,
+        truncated: false,
+        error: null,
+        notice: null,
+        warnings: [],
+        tool: null,
+        tookMs: null,
+        collapsedFiles: {},
+        confirmReplaceAll: null,
+      },
+    }))
+  }
+
+  function sleepNow() {
+    clearSleepTimer()
+    if (disposed || !activeWorkspaceKey) return
+    captureSnapshotAndDrafts()
+    teardownWorkspaceResources({ keepTerminals: true, clearWorkspace: false })
+  }
+
+  async function restoreSnapshotForWorkspace(workspace, generation, epoch) {
+    const wsKey = normalizeWorkspaceKey(workspace.path)
+    const snap = wsKey ? snapshotLru.get(wsKey) : null
+    if (snap === null) return
+    if (snap.searchQuery && store.getState().search.query !== snap.searchQuery) {
+      store.setState(prev => ({ search: { ...prev.search, query: snap.searchQuery } }))
+    }
+    const sortedExpanded = [...snap.expandedPaths].sort((a, b) => a.split('/').length - b.split('/').length)
+    for (const relPath of sortedExpanded) {
+      if (disposed || epoch !== lifecycleEpoch || generation.epoch !== treeEpoch) return
+      const key = nodeKey(workspace.id, relPath)
+      if (store.getState().nodes[key] !== undefined) {
+        setNode(key, { expanded: true })
+        await loadChildren(workspace.id, relPath, generation)
+      }
+    }
+    if (disposed || epoch !== lifecycleEpoch) return
+    const openPaths = [...new Set([
+      ...snap.openTabPaths,
+      ...(wsKey ? dirtyDrafts.listForWorkspace(wsKey).map(item => item.relativePath) : []),
+    ])]
+    if (openPaths.length > 0) {
+      const tabs = openPaths.map(relPath => ({
+        id: nodeKey(workspace.id, relPath),
+        kind: 'file',
+        workspaceId: workspace.id,
+        workspaceTitle: workspace.title,
+        path: relPath,
+        name: baseNameOf(relPath),
+      }))
+      const activePath = snap.activeTabPath && openPaths.includes(snap.activeTabPath) ? snap.activeTabPath : openPaths[0]
+      const activeId = nodeKey(workspace.id, activePath)
+      store.setState({ tabs, activeTabId: activeId })
+      for (const [relPath, pos] of Object.entries(snap.cursors ?? {})) {
+        const id = nodeKey(workspace.id, relPath)
+        evictedCursors.set(id, pos)
+      }
+      const activeCursor = snap.cursors?.[activePath]
+      if (activeCursor?.line > 1) pendingRevealLines.set(activeId, activeCursor.line)
+      await loadFile(activeId, workspace.id, activePath)
+      // 提前把其他存在脏草稿的文件也恢复为 dirty 标记（内容在切到时从 dirtyDrafts 注入编辑器）。
+      if (wsKey) {
+        for (const draft of dirtyDrafts.listForWorkspace(wsKey)) {
+          const id = nodeKey(workspace.id, draft.relativePath)
+          if (id === activeId) continue
+          store.setState(prev => ({
+            files: {
+              ...prev.files,
+              [id]: {
+                status: 'text',
+                text: draft.text,
+                size: draft.bytes,
+                mtimeMs: draft.mtimeMs,
+                dirty: true,
+                saving: false,
+                saveError: null,
+                saveErrorCode: null,
+                editorReady: false,
+                editorError: null,
+                languageError: null,
+                large: draft.bytes > prev.largeFileBytes,
+                evicted: true,
+              },
+            },
+          }))
+        }
+      }
+    }
+  }
+
+  async function hydrateCurrentWorkspace(epoch) {
+    const generation = beginTreeGeneration()
+    store.setState({ loading: true, error: null, sleeping: false })
+    try {
+      const data = await request('bootstrap', {}, { signal: generation.signal })
+      if (disposed || epoch !== lifecycleEpoch || generation.epoch !== treeEpoch) return
+      const workspace = applyBootstrap(data)
+      if (workspace === null) return
+      await loadChildren(workspace.id, '', generation)
+      if (disposed || epoch !== lifecycleEpoch || generation.epoch !== treeEpoch) return
+      await restoreSnapshotForWorkspace(workspace, generation, epoch)
+      void prefetchPathIndex()
+    } catch (error) {
+      if (disposed || epoch !== lifecycleEpoch || generation.epoch !== treeEpoch || error?.name === 'AbortError') return
+      store.setState({ loading: false, error: errorText(error), booted: true })
+      booted = true
+    }
+  }
+
+  function syncContext({ visible = true, chatId = null, workspacePath = null } = {}) {
+    if (disposed) return
+    syncContextCalled = true
+    const nextChatId = typeof chatId === 'string' && chatId.length > 0 ? chatId : null
+    const nextKey = normalizeWorkspaceKey(workspacePath)
+    const cur = store.getState()
+    const transition = classifyLifecycleTransition(
+      { visible: cur.visible, sleeping: cur.sleeping, workspaceKey: activeWorkspaceKey },
+      { visible: Boolean(visible), workspaceKey: nextKey },
+    )
+
+    if (transition === 'same-workspace') {
+      // 场景 A：同工作区切对话——零重建，仅更新 activeChatId。
+      clearSleepTimer()
+      if (cur.activeChatId !== nextChatId) store.setState({ activeChatId: nextChatId })
+      return
+    }
+
+    if (transition === 'hidden') {
+      // 场景 D：分屏收起或切到其他工具——立即中止在途子进程，空闲 sleepIdleMs 后回收重型 DOM/EditorView。
+      abortInFlightBackgroundWork()
+      store.setState({ visible: false, activeChatId: nextChatId })
+      clearSleepTimer()
+      if (sleepIdleMs <= 0) {
+        sleepNow()
+      } else {
+        sleepTimer = setTimeout(() => {
+          sleepTimer = null
+          sleepNow()
+        }, sleepIdleMs)
+        sleepTimer.unref?.()
+      }
+      return
+    }
+
+    if (transition === 'no-workspace') {
+      // 场景 C：无工作区对话——保存快照/脏草稿后彻底释放重资源，进入零内存静态空态。
+      clearSleepTimer()
+      lifecycleEpoch += 1
+      captureSnapshotAndDrafts()
+      activeWorkspaceKey = null
+      teardownWorkspaceResources({ keepTerminals: false, clearWorkspace: true })
+      store.setState({ visible: true, activeChatId: nextChatId, sleeping: false, bound: false, workspace: null, booted: true, loading: false })
+      return
+    }
+
+    if (transition === 'wake') {
+      clearSleepTimer()
+      const wasSleeping = cur.sleeping
+      store.setState({ visible: true, activeChatId: nextChatId })
+      if (wasSleeping) {
+        lifecycleEpoch += 1
+        void hydrateCurrentWorkspace(lifecycleEpoch)
+      }
+      return
+    }
+
+    // 场景 B：切换到另一工作区——保存旧快照与脏草稿、彻底释放旧资源与终端，再水合新工作区。
+    clearSleepTimer()
+    lifecycleEpoch += 1
+    captureSnapshotAndDrafts()
+    teardownWorkspaceResources({ keepTerminals: false, clearWorkspace: true })
+    activeWorkspaceKey = nextKey
+    store.setState({ visible: true, activeChatId: nextChatId, loading: true, booted: false, bound: true })
+    void hydrateCurrentWorkspace(lifecycleEpoch)
   }
 
   function boot() {
-    if (booted) return Promise.resolve()
+    if (syncContextCalled || booted) return Promise.resolve()
     if (bootPromise !== null) return bootPromise
     bootPromise = (async () => {
       const generation = beginTreeGeneration()
@@ -3069,8 +3465,8 @@ export function createController({
       try {
         const data = await request('bootstrap', {}, { signal: generation.signal })
         if (disposed || generation.epoch !== treeEpoch) return
-        const workspaces = applyBootstrap(data)
-        await loadRoots(workspaces, generation)
+        const workspace = applyBootstrap(data)
+        if (workspace !== null) await loadChildren(workspace.id, '', generation)
       } catch (error) {
         if (disposed || generation.epoch !== treeEpoch || error?.name === 'AbortError') return
         store.setState({ loading: false, error: errorText(error), booted: true })
@@ -3091,8 +3487,8 @@ export function createController({
       try {
         const data = await request('bootstrap', {}, { signal: generation.signal })
         if (disposed || generation.epoch !== treeEpoch) return
-        const workspaces = applyBootstrap(data)
-        await loadRoots(workspaces, generation)
+        const workspace = applyBootstrap(data)
+        if (workspace !== null) await loadChildren(workspace.id, '', generation)
       } catch (error) {
         if (disposed || generation.epoch !== treeEpoch || error?.name === 'AbortError') return
         store.setState({ loading: false, error: errorText(error), booted: true })
@@ -3107,8 +3503,13 @@ export function createController({
   function dispose() {
     if (disposed) return
     disposed = true
+    clearSleepTimer()
+    snapshotLru.clear()
+    dirtyDrafts.clear()
+    evictedCursors.clear()
     cancelPendingBlame()
     dismissBlameHover()
+    dismissSelectionCapsule()
     blameCache.clear()
     nonGitDirs.clear()
     lastCursorByTab.clear()
@@ -3125,7 +3526,7 @@ export function createController({
     }
     terminalInstances.clear()
     for (const session of store.getState().terminal.sessions) {
-      void Promise.resolve(request('terminalClose', { sessionId: session.sessionId })).catch(() => {})
+      void Promise.resolve(rawRequest('terminalClose', { sessionId: session.sessionId })).catch(() => {})
     }
     if (editorManager !== null) {
       editorManager.dispose()
@@ -3248,10 +3649,19 @@ export function createController({
   }
 
   function activateTab(id) {
-    if (!store.getState().tabs.some(tab => tab.id === id)) return
+    const state = store.getState()
+    const tab = state.tabs.find(item => item.id === id)
+    if (tab === undefined) return
     cancelPendingBlame()
     dismissBlameHover()
+    dismissSelectionCapsule()
     store.setState({ activeTabId: id })
+    const file = state.files[id]
+    if ((tab.kind ?? 'file') === 'file' && (file === undefined || file.evicted === true || file.status === 'error')) {
+      const savedPos = evictedCursors.get(id)
+      if (savedPos?.line > 1) pendingRevealLines.set(id, savedPos.line)
+      void loadFile(id, tab.workspaceId, tab.path)
+    }
   }
 
   function closeTabsNow(removeIds, preferredActive) {
@@ -3277,6 +3687,9 @@ export function createController({
         historyDiffAborts.delete(id)
       }
       lastCursorByTab.delete(id)
+      evictedCursors.delete(id)
+      const closingTab = store.getState().tabs.find(tab => tab.id === id)
+      if (closingTab && activeWorkspaceKey) dirtyDrafts.delete(activeWorkspaceKey, closingTab.path)
       invalidateBlameCacheForTab(id)
       if (editorManager !== null) editorManager.closeTab(id)
       editorOwners.delete(id)
@@ -3420,6 +3833,7 @@ export function createController({
         doc: text,
         large: size > current.largeFileBytes,
         readOnly: options.readOnly === true,
+        initialDirty: options.initialDirty === true,
       })
       current = store.getState()
       if (disposed || fileSequences.get(id) !== sequence || !current.tabs.some(tab => tab.id === id)) {
@@ -3430,7 +3844,9 @@ export function createController({
       patchFile(id, {
         editorReady: true,
         editorError: null,
+        evicted: false,
         text: undefined,
+        dirty: options.initialDirty === true && options.readOnly !== true,
         languageError: info.languageError ?? null,
         large: info.large === true,
       })
@@ -3450,6 +3866,28 @@ export function createController({
     if (previous !== undefined) previous.abort()
     const abort = new AbortController()
     fileAborts.set(id, abort)
+    // 若该文件在脏草稿池中有未保存修改，优先恢复草稿并保持 dirty 标记，绝不覆盖用户编辑。
+    const savedDraft = activeWorkspaceKey ? dirtyDrafts.get(activeWorkspaceKey, relativePath) : null
+    if (savedDraft !== null) {
+      const fileState = {
+        status: 'text',
+        text: savedDraft.text,
+        size: savedDraft.bytes,
+        mtimeMs: savedDraft.mtimeMs,
+        dirty: true,
+        saving: false,
+        saveError: null,
+        saveErrorCode: null,
+        editorReady: false,
+        editorError: null,
+        languageError: null,
+        large: savedDraft.bytes > store.getState().largeFileBytes,
+      }
+      store.setState(prev => (prev.tabs.some(tab => tab.id === id) ? { files: { ...prev.files, [id]: fileState } } : {}))
+      await prepareEditor(id, sequence, relativePath, fileState.size, fileState.text, { initialDirty: true })
+      if (fileAborts.get(id) === abort) fileAborts.delete(id)
+      return
+    }
     store.setState(prev => ({ files: { ...prev.files, [id]: { status: 'loading' } } }))
     try {
       const data = await request('readFile', { workspaceId, path: relativePath }, { signal: abort.signal })
@@ -3536,6 +3974,7 @@ export function createController({
       const current = store.getState()
       if (!current.tabs.some(item => item.id === id) || current.files[id] === undefined) return false
       manager.markSaved(id, snapshot)
+      if (activeWorkspaceKey) dirtyDrafts.delete(activeWorkspaceKey, tab.path)
       invalidateBlameCacheForTab(id)
       patchFile(id, {
         saving: false,
@@ -3562,7 +4001,7 @@ export function createController({
     if (node.kind !== 'file' || typeof node.workspaceId !== 'string' || typeof node.path !== 'string') return
     const id = nodeKey(node.workspaceId, node.path)
     const state = store.getState()
-    const workspace = state.workspaces.find(item => item.id === node.workspaceId)
+    const workspace = state.workspace
     const workspaceTitle = workspace?.title ?? node.workspaceId
     if (!state.tabs.some(tab => tab.id === id)) {
       const tab = {
@@ -3745,7 +4184,7 @@ export function createController({
     const fileName = target.name || baseNameOf(relativePath)
     const tabId = `history:${nodeKey(workspaceId, relativePath)}`
     const state = store.getState()
-    const workspace = state.workspaces.find(item => item.id === workspaceId)
+    const workspace = state.workspace
     const workspaceTitle = workspace?.title ?? workspaceId
     cancelPendingBlame()
     dismissBlameHover()
@@ -3804,7 +4243,7 @@ export function createController({
     const short = commit.slice(0, 7)
     const tabId = `rev:${workspaceId}\u0000${short}\u0000${targetPath}`
     const state = store.getState()
-    const workspace = state.workspaces.find(item => item.id === workspaceId)
+    const workspace = state.workspace
     const workspaceTitle = workspace?.title ?? workspaceId
     cancelPendingBlame()
     dismissBlameHover()
@@ -4051,7 +4490,7 @@ export function createController({
     const activeTab = state.tabs.find(tab => tab.id === state.activeTabId) ?? null
     const workspaceId = typeof options.workspaceId === 'string' && options.workspaceId !== ''
       ? options.workspaceId
-      : (activeTab?.workspaceId ?? state.workspaces[0]?.id ?? '')
+      : (activeTab?.workspaceId ?? state.workspace?.id ?? '')
     if (workspaceId === '') return null
     const relativePath = typeof options.relativePath === 'string' ? options.relativePath : ''
     const shell = typeof options.shell === 'string' && options.shell !== ''
@@ -4175,6 +4614,15 @@ export function createController({
   }
 
   return {
+    syncContext,
+    sleepNow,
+    setNarrowMode,
+    closeNarrowDrawer,
+    addToChat,
+    addActiveEditorToChat,
+    openEditorContextMenu,
+    closeEditorContextMenu,
+    dismissSelectionCapsule,
     boot,
     refresh,
     dispose,
@@ -4202,7 +4650,6 @@ export function createController({
     focusSearchInput,
     runSearch,
     clearSearchResults,
-    toggleSearchWorkspace,
     toggleSearchFile,
     setAllSearchCollapsed,
     ignoreSearchMatch,
@@ -4230,8 +4677,6 @@ export function createController({
     openExternalEditor,
     searchInFolder,
     clearSearchScope,
-    refreshWorkspaceTree,
-    collapseWorkspaceTree,
     clearFileNotice,
     dismissToast,
     activateTab,

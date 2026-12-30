@@ -166,24 +166,28 @@ assert.equal(workspaceMatchesFilters('ws-x', 'Other', parseSearchFilters('worksp
 // ------------------------------------------------------------ Node 逐行流式降级
 
 const nodeService = createSearchService(ctx, { toolCandidates: [] })
-const nodeSearch = await collect(nodeService, { query: 'needle' })
+const unboundSearch = await collect(nodeService, { query: 'needle' })
+assert.equal(unboundSearch.events.length, 0, '未指定工作区或会话时应返回 0 条结果，不得跨工作区扫盘')
+assert.equal(unboundSearch.done.totalMatches, 0)
+
+const nodeSearch = await collect(nodeService, { query: 'needle', workspaceId: 'ws-a' })
 assert.equal(nodeSearch.done.tool, 'node')
 assert.equal(nodeSearch.done.truncated, false)
 assert.equal(nodeSearch.done.cancelled, false)
-assert.equal(nodeSearch.events.length, 14)
-assert.equal(nodeSearch.done.totalMatches, 14)
-assert.equal(nodeSearch.done.files, 5)
+assert.equal(nodeSearch.events.length, 12)
+assert.equal(nodeSearch.done.totalMatches, 12)
+assert.equal(nodeSearch.done.files, 4)
 const missingCandidate = createSearchService(ctx, {
   toolCandidates: [{ kind: 'rg', command: 'codekit-missing-rg-for-test', label: 'missing' }],
 })
-const missingFallback = await collect(missingCandidate, { query: 'needle' })
+const missingFallback = await collect(missingCandidate, { query: 'needle', workspaceId: 'ws-a' })
 assert.equal(missingFallback.done.tool, 'node', 'rg 候选不存在时应自动降级到 Node 而不是让流错误中止搜索')
 assert.equal(missingFallback.events.length, nodeSearch.events.length)
 missingCandidate.dispose()
 
 let longSearch
 {
-  longSearch = await collect(nodeService, { query: 'LONGLINE4', include: 'src/long.txt' })
+  longSearch = await collect(nodeService, { query: 'LONGLINE4', workspaceId: 'ws-a', include: 'src/long.txt' })
   assert.equal(longSearch.events.length, 3)
   assert.ok(longSearch.events.every(event => event.lineText.length <= 500), '超长行结果载荷必须有上限')
   assert.ok(longSearch.events.every(event => event.lineLength > 0 && typeof event.clipStart === 'number'))
@@ -192,13 +196,13 @@ let longSearch
   assert.ok(longSearch.events[0].lineText.includes('LONGLINE4'))
   assert.equal(longSearch.events[2].clipStart, 0, '短行保持完整文本')
   assert.equal(longSearch.events[2].lineText, 'short LONGLINE4 tail')
-  const longMatch = await collect(nodeService, { query: 'LONGLINE4[abc]{0,400}', regex: true, include: 'src/long.txt' })
+  const longMatch = await collect(nodeService, { query: 'LONGLINE4[abc]{0,400}', regex: true, workspaceId: 'ws-a', include: 'src/long.txt' })
   assert.ok(longMatch.events.length > 0)
   assert.ok(longMatch.events.every(event => event.matchText.length <= 200), '超长匹配预览必须有上限')
   assert.ok(longMatch.events.some(event => event.matchTextTruncated === true))
   assert.ok(longMatch.events.every(event => event.lineText.length <= 500))
 }
-const nodeBomSearch = await collect(nodeService, { query: '^bomtoken', regex: true, include: 'bom.txt' })
+const nodeBomSearch = await collect(nodeService, { query: '^bomtoken', regex: true, workspaceId: 'ws-a', include: 'bom.txt' })
 assert.equal(nodeBomSearch.events.length, 1, 'Node 搜索应剥离首行 BOM 后再匹配')
 assert.equal(nodeBomSearch.events[0].start, 0)
 assert.equal(nodeBomSearch.events[0].lineText, 'bomtoken one bomtoken')
@@ -210,26 +214,26 @@ assert.deepEqual(nodeSearch.events.filter(event => event.relativePath === 'src/c
 assert.equal(nodeSearch.events.some(event => ['ignored.txt', 'build.log', 'vendor/vendor.txt', 'node_modules/pkg.js', 'image.png', 'big.txt'].includes(event.relativePath)), false)
 assert.ok(nodeSearch.events.every(event => typeof event.lineText === 'string' && event.lineText.length <= 2000))
 
-const noIgnore = await collect(nodeService, { query: 'needle', useIgnore: false })
-assert.equal(noIgnore.done.totalMatches, 18, '关闭忽略规则后应包含 vendor/node_modules/ignored/log')
+const noIgnore = await collect(nodeService, { query: 'needle', workspaceId: 'ws-a', useIgnore: false })
+assert.equal(noIgnore.done.totalMatches, 16, '关闭忽略规则后应包含 vendor/node_modules/ignored/log')
 assert.ok(noIgnore.events.some(event => event.relativePath === 'ignored.txt'))
 assert.ok(noIgnore.events.some(event => event.relativePath === 'vendor/vendor.txt'))
 assert.equal(noIgnore.events.some(event => event.relativePath === 'big.txt'), false, '超过 2 MiB 的文件始终跳过')
 assert.equal(noIgnore.events.some(event => event.relativePath === 'image.png'), false, '二进制文件始终跳过')
 
-const caseOnly = await collect(nodeService, { query: 'needle', caseSensitive: true })
+const caseOnly = await collect(nodeService, { query: 'needle', workspaceId: 'ws-a', caseSensitive: true })
 assert.ok(caseOnly.events.length < nodeSearch.events.length)
 assert.ok(caseOnly.events.every(event => event.matchText === 'needle'))
-const wholeOnly = await collect(nodeService, { query: 'needle', wholeWord: true })
+const wholeOnly = await collect(nodeService, { query: 'needle', workspaceId: 'ws-a', wholeWord: true })
 assert.ok(wholeOnly.events.length < nodeSearch.events.length)
 assert.ok(wholeOnly.events.every(event => event.matchText.toLowerCase() === 'needle'))
-const regexOnly = await collect(nodeService, { query: 'need(le|s)', regex: true })
+const regexOnly = await collect(nodeService, { query: 'need(le|s)', regex: true, workspaceId: 'ws-a' })
 assert.ok(regexOnly.events.length > 0)
 assert.ok(regexOnly.events.every(event => ['needle', 'needs'].includes(event.matchText.toLowerCase())))
-const alphaOnly = await collect(nodeService, { query: 'needle', include: 'workspace:Beta' })
-assert.ok(alphaOnly.events.every(event => event.workspaceId === 'ws-b'))
-assert.equal(alphaOnly.done.files, 1)
-const filtered = await collect(nodeService, { query: 'needle', include: '*.php, src/a.php', exclude: 'src/c.php' })
+const betaOnly = await collect(nodeService, { query: 'needle', workspaceId: 'ws-b' })
+assert.ok(betaOnly.events.every(event => event.workspaceId === 'ws-b'))
+assert.equal(betaOnly.done.files, 1)
+const filtered = await collect(nodeService, { query: 'needle', workspaceId: 'ws-a', include: '*.php, src/a.php', exclude: 'src/c.php' })
 assert.ok(filtered.events.every(event => event.relativePath === 'src/a.php'))
 assert.equal(filtered.events.length, 5)
 const scopedFolder = await collect(nodeService, { query: 'needle', scopeWorkspaceId: 'ws-a', scopePathPrefix: 'src/' })
@@ -246,13 +250,13 @@ assert.deepEqual(scopedComma.events.map(event => event.relativePath), ['scope, c
   '结构化范围应支持包含逗号的目录名，不经过逗号分隔的 include 语法')
 assert.equal(scopedComma.done.totalMatches, 1)
 
-const limited = await collect(nodeService, { query: 'needle', maxResults: 3 })
+const limited = await collect(nodeService, { query: 'needle', workspaceId: 'ws-a', maxResults: 3 })
 assert.equal(limited.events.length, 3)
 assert.equal(limited.done.truncated, true)
 assert.equal(limited.done.totalMatches, 3)
 
 const abortController = new AbortController()
-const preparedAbort = nodeService.prepare({ query: 'needle' })
+const preparedAbort = nodeService.prepare({ query: 'needle', workspaceId: 'ws-a' })
 const abortIterator = nodeService.runSearch(preparedAbort, { signal: abortController.signal })
 const first = await abortIterator.next()
 assert.equal(first.done, false)
@@ -276,32 +280,32 @@ if (bundled !== undefined) {
   const skippedMissing = createSearchService(ctx, {
     toolCandidates: [{ kind: 'rg', command: 'codekit-missing-rg-for-test', label: 'missing' }, bundled],
   })
-  const skippedResult = await collect(skippedMissing, { query: 'needle' })
+  const skippedResult = await collect(skippedMissing, { query: 'needle', workspaceId: 'ws-a' })
   assert.equal(skippedResult.done.tool, 'rg', '前一个 rg 候选启动失败后应继续尝试随附 rg')
   assert.equal(skippedResult.events.length, nodeSearch.events.length)
   skippedMissing.dispose()
   const rgService = createSearchService(ctx, { toolCandidates: [bundled] })
-  const rgSearch = await collect(rgService, { query: 'needle' })
+  const rgSearch = await collect(rgService, { query: 'needle', workspaceId: 'ws-a' })
   assert.equal(rgSearch.done.tool, 'rg')
   assert.equal(rgSearch.done.totalMatches, nodeSearch.done.totalMatches)
   const keyOf = event => `${event.workspaceId}|${event.relativePath}|${event.lineNumber}|${event.start}|${event.end}|${event.matchText}`
   assert.deepEqual(rgSearch.events.map(keyOf).sort(), nodeSearch.events.map(keyOf).sort(), 'rg 与 Node 降级结果的位置和文本应完全一致')
-  const rgCases = await collect(rgService, { query: 'needle', caseSensitive: true })
+  const rgCases = await collect(rgService, { query: 'needle', workspaceId: 'ws-a', caseSensitive: true })
   assert.deepEqual(rgCases.events.map(keyOf).sort(), caseOnly.events.map(keyOf).sort())
-  const rgWhole = await collect(rgService, { query: 'needle', wholeWord: true })
+  const rgWhole = await collect(rgService, { query: 'needle', workspaceId: 'ws-a', wholeWord: true })
   assert.deepEqual(rgWhole.events.map(keyOf).sort(), wholeOnly.events.map(keyOf).sort())
   const rgScopedFolder = await collect(rgService, { query: 'needle', scopeWorkspaceId: 'ws-a', scopePathPrefix: 'src/' })
   assert.deepEqual(rgScopedFolder.events.map(keyOf).sort(), scopedFolder.events.map(keyOf).sort(),
     'rg 应使用与 Node 相同的结构化工作区/路径范围')
   const rgScopedComma = await collect(rgService, { query: 'scopetoken', scopeWorkspaceId: 'ws-a', scopePathPrefix: 'scope, comma/' })
   assert.deepEqual(rgScopedComma.events.map(keyOf).sort(), scopedComma.events.map(keyOf).sort())
-  const rgNoIgnore = await collect(rgService, { query: 'needle', useIgnore: false })
+  const rgNoIgnore = await collect(rgService, { query: 'needle', workspaceId: 'ws-a', useIgnore: false })
   assert.equal(rgNoIgnore.done.totalMatches, noIgnore.done.totalMatches)
-  const rgLimited = await collect(rgService, { query: 'needle', maxResults: 3 })
+  const rgLimited = await collect(rgService, { query: 'needle', workspaceId: 'ws-a', maxResults: 3 })
   assert.equal(rgLimited.events.length, 3)
   assert.equal(rgLimited.done.truncated, true)
   const rgAbort = new AbortController()
-  const rgIterator = rgService.runSearch(rgService.prepare({ query: 'needle' }), { signal: rgAbort.signal })
+  const rgIterator = rgService.runSearch(rgService.prepare({ query: 'needle', workspaceId: 'ws-a' }), { signal: rgAbort.signal })
   const rgFirst = await rgIterator.next()
   assert.equal(rgFirst.done, false)
   rgAbort.abort()
@@ -309,26 +313,26 @@ if (bundled !== undefined) {
   assert.equal(rgSecond.value.type, 'done')
   assert.equal(rgSecond.value.cancelled, true)
   assert.equal((await rgIterator.next()).done, true)
-  const rgLong = await collect(rgService, { query: 'LONGLINE4', include: 'src/long.txt' })
+  const rgLong = await collect(rgService, { query: 'LONGLINE4', workspaceId: 'ws-a', include: 'src/long.txt' })
   assert.deepEqual(
     rgLong.events.map(event => [event.lineNumber, event.lineText, event.clipStart, event.lineLength, event.matchText]),
     longSearch.events.map(event => [event.lineNumber, event.lineText, event.clipStart, event.lineLength, event.matchText]),
     'rg 与 Node 的超长行片段应完全一致',
   )
-  const rgLookahead = await collect(rgService, { query: 'needle(?=\\s)', regex: true })
-  const nodeLookahead = await collect(nodeService, { query: 'needle(?=\\s)', regex: true })
+  const rgLookahead = await collect(rgService, { query: 'needle(?=\\s)', regex: true, workspaceId: 'ws-a' })
+  const nodeLookahead = await collect(nodeService, { query: 'needle(?=\\s)', regex: true, workspaceId: 'ws-a' })
   assert.equal(rgLookahead.done.tool, 'node', 'rg 不支持的前后瞻正则应直接使用 Node 引擎')
   assert.ok(rgLookahead.events.length > 0)
   assert.deepEqual(rgLookahead.events.map(keyOf).sort(), nodeLookahead.events.map(keyOf).sort())
-  const rgBom = await collect(rgService, { query: '^bomtoken', regex: true, include: 'bom.txt' })
-  const nodeBom = await collect(nodeService, { query: '^bomtoken', regex: true, include: 'bom.txt' })
+  const rgBom = await collect(rgService, { query: '^bomtoken', regex: true, workspaceId: 'ws-a', include: 'bom.txt' })
+  const nodeBom = await collect(nodeService, { query: '^bomtoken', regex: true, workspaceId: 'ws-a', include: 'bom.txt' })
   assert.equal(rgBom.done.tool, 'rg')
   assert.deepEqual(
     rgBom.events.map(event => [event.lineNumber, event.start, event.end, event.lineText]),
     nodeBom.events.map(event => [event.lineNumber, event.start, event.end, event.lineText]),
     'rg 与 Node 对 BOM 文件的首行列偏移必须一致',
   )
-  const rgBomFile = await collect(rgService, { query: 'bomtoken', include: 'bom-rg.txt' })
+  const rgBomFile = await collect(rgService, { query: 'bomtoken', workspaceId: 'ws-a', include: 'bom-rg.txt' })
   assert.equal(rgBomFile.events[0].start, 0)
   const rgBomSingle = await rgService.replace({
     mode: 'single',
@@ -442,7 +446,7 @@ const skipped = await nodeService.replace({
 })
 assert.equal(skipped.filesChanged, 0)
 assert.equal(skipped.replacements, 0)
-assert.deepEqual(skipped.results.map(result => result.reason), ['binary', 'too-large', 'invalid-path', 'workspace-not-found'])
+assert.deepEqual(skipped.results.map(result => result.reason), ['binary', 'too-large', 'invalid-path', 'workspace-not-bound'])
 assert.equal((await fs.stat(path.join(alpha, 'big.txt'))).size, 2 * 1024 * 1024 + 23, '跳过文件不应被改写')
 
 const bomReplace = await nodeService.replace({
@@ -559,7 +563,7 @@ function makeApiResponse() {
 const apiHandler = createApiHandler({ service: {}, searchService: nodeService, apiPath: '/dsh-codekit/api' })
 {
   const response = makeApiResponse()
-  await apiHandler(makeApiRequest('searchText', { query: 'needle' }), response)
+  await apiHandler(makeApiRequest('searchText', { query: 'needle', workspaceId: 'ws-a' }), response)
   assert.equal(response.state.status, 200)
   assert.equal(response.state.headers['content-type'], 'application/x-ndjson; charset=utf-8')
   assert.equal(response.state.headers['cache-control'], 'no-store')
