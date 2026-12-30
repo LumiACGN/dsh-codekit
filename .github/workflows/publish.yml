@@ -55,3 +55,48 @@ jobs:
           else
             npm publish --provenance --access public
           fi
+
+  release:
+    name: Create GitHub Release
+    needs: publish
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Create GitHub Release from CHANGELOG
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          VERSION="${TAG#v}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "GitHub Release $TAG already exists; skipping."
+            exit 0
+          fi
+          NOTES_FILE="$(mktemp)"
+          RC=0
+          node -e '
+            const fs = require("node:fs");
+            const ver = process.argv[1];
+            const raw = fs.existsSync("CHANGELOG.md") ? fs.readFileSync("CHANGELOG.md", "utf8") : "";
+            const escaped = ver.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            const re = new RegExp(`^## ${escaped}(?: \\([^\\n]*\\))?\\r?\\n\\r?\\n([\\s\\S]*?)(?=\\r?\\n## |$)`, "m");
+            const m = re.exec(raw);
+            if (m && m[1].trim()) {
+              const pkg = JSON.parse(fs.readFileSync("package.json", "utf8")).name;
+              fs.writeFileSync(process.argv[2], `${m[1].trim()}\n\n---\nnpm: https://www.npmjs.com/package/${pkg}/v/${ver}\n`);
+              process.exit(0);
+            }
+            process.exit(2);
+          ' "$VERSION" "$NOTES_FILE" || RC=$?
+          if [ "$RC" -eq 0 ]; then
+            gh release create "$TAG" --title "$TAG" --notes-file "$NOTES_FILE" --latest
+          else
+            gh release create "$TAG" --title "$TAG" --generate-notes --latest
+          fi
+          rm -f "$NOTES_FILE"
