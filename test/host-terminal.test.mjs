@@ -189,7 +189,8 @@ try {
   const detach = fallbackService.attachStream({ sessionId: session.sessionId }, evt => {
     if (evt.type === 'data') collected.push(evt.data)
   }, () => {})
-  fallbackService.writeInput({ sessionId: session.sessionId, data: 'echo CODEKIT_TERM_OK\r\n' })
+  const eol = process.platform === 'win32' ? '\r\n' : '\n'
+  fallbackService.writeInput({ sessionId: session.sessionId, data: `echo CODEKIT_TERM_OK${eol}` })
   await new Promise(resolve => setTimeout(resolve, 600))
   detach()
   assert.ok(collected.join('').includes('CODEKIT_TERM_OK'), '管道降级模式应能回显命令输出')

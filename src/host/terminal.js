@@ -146,8 +146,8 @@ function defaultLoadNodePty({ resourcesPath = process.resourcesPath, execPath = 
   return null
 }
 
-/** 彻底终止进程树，防止 Windows 下残留 PowerShell / cmd 僵尸进程。 */
-function killProcessTree(pid, platform, execFileImpl = execFile) {
+/** 彻底终止进程树，防止 Windows 下残留 PowerShell / cmd 僵尸进程，POSIX 下避免悬挂 Promise。 */
+function killProcessTree(pid, platform, execFileImpl = execFile, exitPromise = null) {
   if (!Number.isInteger(pid) || pid <= 0) return Promise.resolve()
   if (platform === 'win32') {
     return new Promise(resolve => {
@@ -169,15 +169,25 @@ function killProcessTree(pid, platform, execFileImpl = execFile) {
     try { process.kill(pid, 'SIGTERM') } catch { return Promise.resolve() }
   }
   return new Promise(resolve => {
+    let settled = false
+    const finish = () => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve()
+    }
+    // 不可调用 timer.unref()：否则在无其他活跃句柄时会导致 await killProcessTree 悬空（Node 退出码 13）。
     const timer = setTimeout(() => {
       try {
         process.kill(-pid, 'SIGKILL')
       } catch {
         try { process.kill(pid, 'SIGKILL') } catch { /* 已退出 */ }
       }
-      resolve()
+      finish()
     }, 600)
-    timer.unref?.()
+    if (exitPromise !== null && typeof exitPromise.then === 'function') {
+      exitPromise.then(finish, finish)
+    }
   })
 }
 
@@ -309,6 +319,8 @@ export function createTerminalService(ctx, options = {}) {
     flushPendingOutput(session)
     session.exited = true
     session.exitCode = Number.isInteger(exitCode) ? exitCode : 0
+    session.resolveExit?.()
+    session.resolveExit = null
     if (session.stream !== null) {
       try {
         session.stream.write({ type: 'exit', code: session.exitCode })
@@ -378,7 +390,10 @@ export function createTerminalService(ctx, options = {}) {
       closed: false,
       exited: false,
       exitCode: null,
+      exitPromise: null,
+      resolveExit: null,
     }
+    session.exitPromise = new Promise(resolve => { session.resolveExit = resolve })
 
     const ptyMod = resolveNodePty()
     if (ptyMod !== null && typeof ptyMod.spawn === 'function') {
@@ -551,7 +566,7 @@ export function createTerminalService(ctx, options = {}) {
       try { session.child.kill() } catch { /* 忽略 */ }
     }
     if (pid !== null && !session.exited) {
-      await killProcessTree(pid, platform, execFileImpl)
+      await killProcessTree(pid, platform, execFileImpl, session.exitPromise)
     }
   }
 
