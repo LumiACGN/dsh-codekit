@@ -125,9 +125,12 @@ export function createWorkspaceSnapshotLru(limit = WORKSPACE_SNAPSHOT_LRU_LIMIT)
  * 创建跨工作区独立的未保存脏草稿映射表。
  * 键为 `${workspaceKey}\0${relativePath}`，带单文件 2 MiB 与总量 16 MiB 上限保护。
  */
+export const MAX_DIRTY_DRAFT_ENTRIES = 100
+
 export function createDirtyDraftStore({
   maxFileBytes = MAX_DIRTY_DRAFT_BYTES,
   maxTotalBytes = MAX_TOTAL_DIRTY_BYTES,
+  maxEntries = MAX_DIRTY_DRAFT_ENTRIES,
 } = {}) {
   const map = new Map()
   let totalBytes = 0
@@ -157,6 +160,17 @@ export function createDirtyDraftStore({
       const key = makeKey(workspaceKey, relativePath)
       const prev = map.get(key)
       const prevBytes = prev?.bytes ?? 0
+      // 条目数超上限时先逐出其他工作区最旧草稿（防大量 0 字节草稿无限增长）。
+      if (prev === undefined && map.size >= maxEntries) {
+        for (const [candidateKey, candidate] of [...map.entries()]) {
+          if (map.size < maxEntries) break
+          if (candidate.workspaceKey === workspaceKey) continue
+          deleteKey(candidateKey)
+        }
+      }
+      if (prev === undefined && map.size >= maxEntries) {
+        return { saved: false, reason: 'quota-exceeded', bytes }
+      }
       // 超总量时先逐出其他工作区最旧草稿，尽量保护当前正在编辑的工作区草稿。
       if (totalBytes - prevBytes + bytes > maxTotalBytes) {
         for (const [candidateKey, candidate] of [...map.entries()]) {

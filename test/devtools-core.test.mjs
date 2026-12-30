@@ -23,8 +23,10 @@ import {
   formatRelativeFromMs,
   getTimestampPreset,
   minifyJson,
+  parseFlexibleDate,
   parseJsonDetailed,
   serializePhp,
+  sortJsonKeysDeep,
   tokenizeJson,
   unescapeJson,
   unicodeDecode,
@@ -224,6 +226,26 @@ import { SNIFF_MAX_BYTES, detectPasteRoute, sniffSelectionText } from '../src/cl
   assert.equal(sniffSelectionText('const answer = 42'), null)
   assert.equal(sniffSelectionText('x'.repeat(SNIFF_MAX_BYTES + 1)), null, '超过 10 KiB 不嗅探')
   assert.equal(detectPasteRoute('a:1:{s:1:"x";i:2;}')?.tab, 'php')
+}
+
+// ------------------------------------------------------------ 安全与边界回归
+
+{
+  // 合法包含 \" 转义引号的 PHP 序列化字符串不应被预清洗破坏
+  const escapedPhp = 'a:1:{s:1:"x";s:2:"\\"";}'
+  assert.deepEqual(unserializePhp(escapedPhp).value, { x: '\\"' })
+
+  // sortJsonKeysDeep 必须保留 __proto__ 为自有可枚举属性
+  const protoInput = JSON.parse('{"z":1,"__proto__":{"b":2,"a":1}}')
+  const sortedProto = sortJsonKeysDeep(protoInput)
+  assert.equal(Object.prototype.hasOwnProperty.call(sortedProto, '__proto__'), true)
+  assert.deepEqual(Object.keys(sortedProto), ['__proto__', 'z'])
+  assert.deepEqual(Object.keys(sortedProto.__proto__), ['a', 'b'])
+
+  // 跨日历非法日期拒绝 & 非补零日期兼容
+  assert.equal(parseFlexibleDate('2024-02-30T12:00:00Z'), null, '非法日期 2024-02-30 必须拒绝')
+  const unpadded = parseFlexibleDate('2024-5-3 9:05:00Z')
+  assert.ok(unpadded instanceof Date && unpadded.toISOString() === '2024-05-03T09:05:00.000Z', '非补零日期应正确解析')
 }
 
 console.log('devtools-core: 全部断言通过')

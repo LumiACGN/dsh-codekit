@@ -670,6 +670,18 @@ const apiHandler = createApiHandler({ service: {}, searchService: nodeService, a
   assert.equal(response.state.ended, true)
 }
 
+// 线性 NFA glob 匹配防 ReDoS 回归 + client.search.js 导出 replaceMatchesInText
+{
+  const started = Date.now()
+  const adversarial = 'a*'.repeat(12) + 'b'
+  const rules = parseSearchFilters(adversarial)
+  assert.equal(pathMatchesFilters('a'.repeat(50), rules, []), false)
+  assert.ok(Date.now() - started < 50, '对抗性多星号 glob 必须在线性时间内结束（无 ReDoS 回溯）')
+
+  const clientSearchSource = await fs.readFile(path.join(packageRoot, 'client.search.js'), 'utf8')
+  assert.match(clientSearchSource, /replaceMatchesInText/u, 'client.search.js 必须导出 replaceMatchesInText')
+}
+
 nodeService.dispose()
 
 console.log('search: 全部断言通过')

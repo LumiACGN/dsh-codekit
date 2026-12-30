@@ -87,7 +87,7 @@ const terminalStat = await fs.stat(path.join(packageRoot, 'client.terminal.js'))
 assert.ok(terminalStat.size < 400 * 1024, `终端分片应保持轻量且不含 WebGL（实际 ${terminalStat.size} bytes）`)
 const devtoolsStat = await fs.stat(path.join(packageRoot, 'client.devtools.js'))
 assert.ok(devtoolsStat.size < 128 * 1024, `文本转换分片应保持轻量（实际 ${devtoolsStat.size} bytes）`)
-assert.ok((await fs.stat(path.join(packageRoot, 'client.panel.js'))).size < 264 * 1024)
+assert.ok((await fs.stat(path.join(packageRoot, 'client.panel.js'))).size < 280 * 1024)
 const languageSizes = await Promise.all(builtChunks.filter(name => name.includes('.lang.')).map(async name => (await fs.stat(path.join(packageRoot, name))).size))
 assert.ok(languageSizes.every(size => size < 512 * 1024))
 

@@ -82,10 +82,15 @@ export async function apiStreamRequest(action, payload, options = {}) {
   }
   if (response.body !== null && response.body !== undefined && typeof response.body.getReader === 'function') {
     const reader = response.body.getReader()
-    while (true) {
-      const { value, done } = await reader.read()
-      if (done) break
-      await consume(decoder.decode(value, { stream: true }))
+    try {
+      while (true) {
+        const { value, done } = await reader.read()
+        if (done) break
+        await consume(decoder.decode(value, { stream: true }))
+      }
+    } finally {
+      try { await reader.cancel?.() } catch { /* 忽略已关闭流 */ }
+      try { reader.releaseLock?.() } catch { /* 忽略 */ }
     }
   } else {
     const text = await response.text()

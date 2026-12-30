@@ -44,6 +44,7 @@ export function createTreeComponents(React, { Icons, FileIcon }) {
               void controller.confirmInlineEdit()
             } else if (event.key === 'Escape') {
               event.preventDefault()
+              event.stopPropagation?.()
               controller.cancelInlineEdit()
             }
           },

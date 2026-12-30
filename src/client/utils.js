@@ -24,7 +24,6 @@ export const BLAME_MAX_FILE_BYTES = 1024 * 1024
 export const SIDEBAR_MIN = 220
 export const SIDEBAR_MAX = 560
 export const SIDEBAR_DEFAULT = 300
-export const TREE_CONCURRENCY = 4
 export const RECENT_LIMIT = 50
 export const QUICK_DEBOUNCE_MS = 40
 export const QUICK_RESULT_LIMIT = 50
@@ -309,20 +308,6 @@ export function writeRecentFiles(files) {
     fileName: item.fileName,
     openedAt: item.openedAt,
   }))))
-}
-
-export async function runPool(items, limit, worker) {
-  let cursor = 0
-  const size = Math.min(Math.max(1, limit), items.length)
-  const workers = Array.from({ length: size }, async () => {
-    while (true) {
-      const index = cursor
-      cursor += 1
-      if (index >= items.length) return
-      await worker(items[index], index)
-    }
-  })
-  await Promise.all(workers)
 }
 
 export function createStore(initial) {

@@ -273,10 +273,49 @@ try {
     error => error.code === 'invalid-reset-mode',
   )
 
-  const hardRes = await service.reset({ workspaceId: 'ws-git', path: 'src/app.js', commit: secondCommit, mode: 'hard' })
+  await assert.rejects(
+    service.reset({ workspaceId: 'ws-git', path: 'src/app.js', commit: secondCommit, mode: 'hard' }),
+    error => error.code === 'hard-reset-confirmation-required',
+  )
+  const hardRes = await service.reset({ workspaceId: 'ws-git', path: 'src/app.js', commit: secondCommit, mode: 'hard', confirmHard: true })
   assert.equal(hardRes.ok, true)
   assert.equal(await git(['rev-parse', 'HEAD']), secondCommit)
   assert.equal((await fs.readFile(path.join(repoDir, 'src', 'app.js'), 'utf8')).replace(/\r\n/gu, '\n'), 'line 1\nline 2 updated\nline 3\nline 4\nline 5\nline 6\nline 7\n')
+
+  // 9. NUL 字符参数拒绝
+  await assert.rejects(
+    service.fileHistory({ workspaceId: 'ws-git', path: 'src/app.js', query: 'bad\0query' }),
+    error => error.status === 400,
+  )
+  await assert.rejects(
+    service.createTag({ workspaceId: 'ws-git', path: 'src/app.js', commit: secondCommit, name: 'v0.2.0-nul', message: 'msg\0nul' }),
+    error => error.status === 400,
+  )
+
+  // 10. 禁止子目录工作区向上逃逸到祖先 Git 仓库
+  const nestedWsDir = path.join(repoDir, 'nested-ws')
+  await fs.mkdir(nestedWsDir, { recursive: true })
+  await fs.writeFile(path.join(nestedWsDir, 'child.txt'), 'nested\n', 'utf8')
+  const nestedCtx = {
+    get(name) {
+      if (name !== 'workspaceRegistry') return undefined
+      return {
+        list: () => [{ id: 'ws-nested', title: 'Nested', defaultEnvironmentId: 'env-n' }],
+        environments: { mainDirectory: () => nestedWsDir, get: () => undefined },
+      }
+    },
+  }
+  const nestedService = createGitService(nestedCtx)
+  try {
+    const nestedBlame = await nestedService.blameLine({ workspaceId: 'ws-nested', path: 'child.txt', line: 1 })
+    assert.deepEqual(nestedBlame, { supported: false, reason: 'not-git-repo', line: 1 }, '工作区子目录不得向上逃逸查询父仓库 blame')
+    await assert.rejects(
+      nestedService.reset({ workspaceId: 'ws-nested', path: 'child.txt', commit: secondCommit, mode: 'hard', confirmHard: true }),
+      error => error.code === 'not-git-repo' || error.code === 'not-a-git-repo' || error.status === 403 || error.status === 400,
+    )
+  } finally {
+    nestedService.dispose()
+  }
 } finally {
   service.dispose()
   await fs.rm(fixtureRoot, { recursive: true, force: true }).catch(() => {})

@@ -40,6 +40,7 @@ import * as cmAutocomplete from '@codemirror/autocomplete'
 import * as lezerHighlight from '@lezer/highlight'
 import * as lezerCommon from '@lezer/common'
 import * as lezerLr from '@lezer/lr'
+import { detectDarkMode } from '../utils.js'
 
 /** 语言分片实际引用的 CodeMirror / Lezer 共享运行时（已移除未使用的 lint / commands / search）。 */
 export const shared = {
@@ -482,25 +483,6 @@ function buildTheme(dark) {
 const lightTheme = buildTheme(false)
 const darkTheme = buildTheme(true)
 
-function detectDarkMode() {
-  try {
-    if (typeof document !== 'undefined') {
-      const root = document.documentElement
-      const attr = root?.getAttribute?.('data-theme') || root?.getAttribute?.('data-color-scheme')
-      if (attr === 'dark') return true
-      if (attr === 'light') return false
-      if (root?.classList?.contains?.('dark')) return true
-      if (root?.classList?.contains?.('light')) return false
-    }
-    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
-      return window.matchMedia('(prefers-color-scheme: dark)').matches
-    }
-  } catch {
-    // 忽略探测异常。
-  }
-  return false
-}
-
 const highlightStyle = HighlightStyle.define([
   { tag: [t.controlKeyword], color: 'var(--dck-syn-control)' },
   { tag: [t.keyword, t.definitionKeyword, t.moduleKeyword, t.operatorKeyword, t.modifier, t.self], color: 'var(--dck-syn-keyword)' },
@@ -704,7 +686,8 @@ class EditorWorkspace {
     if (tab === undefined || tab.readOnly === true || typeof replacement !== 'string') return false
     const state = this.currentState(tab)
     const sel = state.selection.main
-    const useWhole = wholeDocument === true || sel.empty
+    if (wholeDocument !== true && sel.empty) return false
+    const useWhole = wholeDocument === true
     const from = useWhole ? 0 : sel.from
     const to = useWhole ? state.doc.length : sel.to
     const spec = {
@@ -912,7 +895,8 @@ class EditorWorkspace {
           scroller.removeEventListener?.('scroll', onScroll)
         }
       }
-      if (typeof requestAnimationFrame === 'function') {
+      const hasPendingReveal = tab.pendingRevealLine !== null && tab.pendingRevealLine !== undefined
+      if (!hasPendingReveal && typeof requestAnimationFrame === 'function') {
         requestAnimationFrame(() => {
           if (this.view === view && tab.view === view && tab.scroll.top > 0) {
             scroller.scrollTop = tab.scroll.top
@@ -927,6 +911,7 @@ class EditorWorkspace {
       if (typeof view.dispatch === 'function') {
         view.dispatch({ effects: EditorView.scrollIntoView(position, { y: 'center' }) })
       }
+      tab.scroll.top = 0
       tab.pendingRevealLine = null
     }
     this.emitCursorLine(tab, true)
@@ -1079,6 +1064,8 @@ class EditorWorkspace {
     if (newId !== oldId) {
       this.tabs.delete(oldId)
       this.tabs.set(newId, tab)
+      const orderIdx = this.accessOrder.indexOf(oldId)
+      if (orderIdx >= 0) this.accessOrder[orderIdx] = newId
       if (this.activeId === oldId) this.activeId = newId
     }
     tab.id = newId

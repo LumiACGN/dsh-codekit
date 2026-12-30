@@ -64,7 +64,12 @@ export function sortJsonKeysDeep(value) {
   if (value !== null && typeof value === 'object') {
     const out = {}
     for (const key of Object.keys(value).sort((a, b) => (a < b ? -1 : (a > b ? 1 : 0)))) {
-      out[key] = sortJsonKeysDeep(value[key])
+      const sortedVal = sortJsonKeysDeep(value[key])
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+        Object.defineProperty(out, key, { value: sortedVal, enumerable: true, writable: true, configurable: true })
+      } else {
+        out[key] = sortedVal
+      }
     }
     return out
   }

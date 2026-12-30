@@ -21,6 +21,7 @@ import {
   CodekitError,
   isInsideRoot,
   normalizeRelativePath,
+  resolveCommandOnPath,
   resolveWorkspaceTarget,
 } from './fs-utils.js'
 import { requireScopedWorkspace } from './workspaces.js'
@@ -34,6 +35,7 @@ const COMMIT_BODY_MAX_CHARS = 8 * 1024
 const DEFAULT_TIMEOUT_MS = 30_000
 const BLAME_TIMEOUT_MS = 10_000
 const MAX_BUFFER_BYTES = 16 * 1024 * 1024
+const MAX_HISTORY_RECORD_BYTES = 4 * 1024 * 1024
 const STDERR_CAP_BYTES = 256 * 1024
 const ZERO_COMMIT_HASH = '0000000000000000000000000000000000000000'
 const COMMIT_PATTERN = /^[0-9a-f]{7,40}$/i
@@ -142,8 +144,16 @@ function pathKey(target, platform = process.platform) {
  */
 export function createGitRunner(options = {}) {
   const defaultTimeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
-  const gitCommand = options.gitCommand ?? 'git'
+  const gitCommand = typeof options.gitCommand === 'string' && options.gitCommand.length > 0
+    ? options.gitCommand
+    : (process.platform === 'win32' ? resolveCommandOnPath('git', { platform: 'win32' }) : 'git')
   const activeReadOnly = new Set()
+
+  function missingGitError() {
+    const error = new Error('未在系统 PATH 中找到 git 可执行文件')
+    error.code = 'ENOENT'
+    return error
+  }
 
   function dispose() {
     for (const child of activeReadOnly) {
@@ -153,7 +163,10 @@ export function createGitRunner(options = {}) {
   }
 
   function invoke(cwd, args, runOptions = {}) {
-    const fullArgs = ['-c', 'core.quotepath=false', ...args]
+    const fullArgs = ['-c', 'core.quotepath=false', '-c', 'core.fsmonitor=false', ...args]
+    if (gitCommand === null) {
+      return Promise.resolve({ error: missingGitError(), stdout: '', stderr: 'git not found on PATH', args: fullArgs })
+    }
     const signal = runOptions.signal
     if (signal?.aborted === true) {
       const error = new Error('请求已取消')
@@ -215,7 +228,10 @@ export function createGitRunner(options = {}) {
   }
 
   function execBuffer(cwd, args, runOptions = {}) {
-    const fullArgs = ['-c', 'core.quotepath=false', ...args]
+    const fullArgs = ['-c', 'core.quotepath=false', '-c', 'core.fsmonitor=false', ...args]
+    if (gitCommand === null) {
+      return Promise.resolve({ ok: false, buffer: Buffer.alloc(0), summary: 'git not found on PATH' })
+    }
     const signal = runOptions.signal
     if (signal?.aborted === true) {
       return Promise.resolve({ ok: false, buffer: Buffer.alloc(0), summary: '请求已取消', aborted: true })
@@ -249,7 +265,10 @@ export function createGitRunner(options = {}) {
   }
 
   function streamHead(cwd, args, runOptions = {}) {
-    const fullArgs = ['-c', 'core.quotepath=false', ...args]
+    const fullArgs = ['-c', 'core.quotepath=false', '-c', 'core.fsmonitor=false', ...args]
+    if (gitCommand === null) {
+      return Promise.resolve({ ok: false, stdout: '', stderr: 'git not found on PATH', summary: 'git not found on PATH', truncated: false })
+    }
     const maxChars = runOptions.maxChars ?? DIFF_MAX_CHARS
     const signal = runOptions.signal
     if (signal?.aborted === true) {
@@ -318,7 +337,10 @@ export function createGitRunner(options = {}) {
   }
 
   function streamHistoryRecords(cwd, args, runOptions = {}) {
-    const fullArgs = ['-c', 'core.quotepath=false', ...args]
+    const fullArgs = ['-c', 'core.quotepath=false', '-c', 'core.fsmonitor=false', ...args]
+    if (gitCommand === null) {
+      return Promise.resolve({ ok: false, commits: [], stderr: 'git not found on PATH', summary: 'git not found on PATH' })
+    }
     const skip = Math.max(0, Number(runOptions.skip) || 0)
     const limit = Math.max(1, Number(runOptions.limit) || 26)
     const fallbackPath = runOptions.fallbackPath ?? ''
@@ -382,6 +404,10 @@ export function createGitRunner(options = {}) {
       child.stdout.on('data', chunk => {
         if (settled || hitLimit) return
         buffer += chunk
+        if (buffer.length > MAX_HISTORY_RECORD_BYTES) {
+          const lastRec = buffer.lastIndexOf(RECORD)
+          if (lastRec < 0) buffer = buffer.slice(0, MAX_HISTORY_RECORD_BYTES)
+        }
         let idx
         while ((idx = buffer.indexOf(RECORD)) >= 0) {
           const head = buffer.slice(0, idx)
@@ -550,7 +576,7 @@ export function createGitService(ctx, options = {}) {
     }
   }
 
-  async function assertSafeRefName(repoRoot, rawName, kind) {
+  async function assertSafeRefName(repoRoot, rawName, kind, signal) {
     const label = kind === 'tag' ? '标签名' : '分支名'
     const code = kind === 'tag' ? 'tag-invalid' : 'branch-invalid'
     if (typeof rawName !== 'string') throw new CodekitError(`${label}不能为空`, code, 400)
@@ -568,19 +594,25 @@ export function createGitService(ctx, options = {}) {
     const checkArgs = kind === 'tag'
       ? ['check-ref-format', `refs/tags/${name}`]
       : ['check-ref-format', '--branch', name]
-    const check = await git.safe(repoRoot, checkArgs)
+    const check = await git.safe(repoRoot, checkArgs, signal !== undefined ? { signal } : {})
+    if (check.aborted === true) throw new CodekitError('请求已取消', 'git-aborted', 499)
     if (!check.ok) {
       throw new CodekitError(`Git 不接受该${label}：${check.summary || name}`, code, 400)
     }
     return name
   }
 
-  async function resolveRepoForDir(directory, signal) {
-    const key = pathKey(directory, platform)
+  async function resolveRepoForDir(directory, signal, workspaceRootReal) {
+    const key = `${pathKey(workspaceRootReal || '', platform)}\u0000${pathKey(directory, platform)}`
     const cached = repoCache.get(key)
     if (cached !== undefined) return cached
+    const ceiling = typeof workspaceRootReal === 'string' && workspaceRootReal.length > 0
+      ? path.dirname(workspaceRootReal)
+      : ''
+    const envExtra = ceiling && ceiling !== workspaceRootReal ? { GIT_CEILING_DIRECTORIES: ceiling } : undefined
     const result = await git.safe(directory, ['rev-parse', '--show-toplevel'], {
       timeoutMs: 5_000,
+      ...(envExtra !== undefined ? { env: envExtra } : {}),
       ...(signal !== undefined ? { signal } : {}),
     })
     if (result.aborted === true) {
@@ -595,6 +627,13 @@ export function createGitService(ctx, options = {}) {
     try {
       repoRootReal = await fsImpl.realpath(result.stdout.trim())
     } catch {
+      const value = { isRepo: false, repoRootReal: null }
+      repoCache.set(key, value)
+      return value
+    }
+    // 严格阻止工作区外的父仓库逃逸（避免跨目录读取与破坏性 reset）
+    if (typeof workspaceRootReal === 'string' && workspaceRootReal.length > 0
+      && !isInsideRoot(workspaceRootReal, repoRootReal, platform)) {
       const value = { isRepo: false, repoRootReal: null }
       repoCache.set(key, value)
       return value
@@ -619,20 +658,23 @@ export function createGitService(ctx, options = {}) {
       platform,
     })
     const targetDir = resolved.stats.isDirectory() ? resolved.real : path.dirname(resolved.real)
-    const repo = await resolveRepoForDir(targetDir, optionsArg.signal)
+    const repo = await resolveRepoForDir(targetDir, optionsArg.signal, workspaceRootReal)
     if (!repo.isRepo) {
       return {
         isRepo: false,
         workspace,
+        workspaceRootReal,
         resolved,
         repoRootReal: null,
         repoRelativePath: '',
       }
     }
-    if (!isInsideRoot(repo.repoRootReal, resolved.real, platform)) {
+    if (!isInsideRoot(repo.repoRootReal, resolved.real, platform)
+      || !isInsideRoot(workspaceRootReal, repo.repoRootReal, platform)) {
       return {
         isRepo: false,
         workspace,
+        workspaceRootReal,
         resolved,
         repoRootReal: null,
         repoRelativePath: '',
@@ -642,6 +684,7 @@ export function createGitService(ctx, options = {}) {
     return {
       isRepo: true,
       workspace,
+      workspaceRootReal,
       resolved,
       repoRootReal: repo.repoRootReal,
       repoRelativePath,
@@ -845,17 +888,24 @@ export function createGitService(ctx, options = {}) {
     } else if (branchInput === '' || branchInput === 'HEAD') {
       args.push('--follow')
     } else {
-      const safeBranch = await assertSafeRefName(context.repoRootReal, branchInput, 'branch')
-      const verified = await git.safe(context.repoRootReal, ['rev-parse', '--verify', '--end-of-options', safeBranch])
+      const safeBranch = await assertSafeRefName(context.repoRootReal, branchInput, 'branch', callOptions.signal)
+      const verified = await git.safe(
+        context.repoRootReal,
+        ['rev-parse', '--verify', '--end-of-options', safeBranch],
+        callOptions.signal !== undefined ? { signal: callOptions.signal } : {},
+      )
+      if (verified.aborted === true) throw new CodekitError('请求已取消', 'git-aborted', 499)
       if (!verified.ok) throw new CodekitError(`未找到分支：${safeBranch}`, 'branch-not-found', 404)
       args.push('--follow', safeBranch)
     }
     args.push('--name-only', `--pretty=format:${format}`)
     if (queryInput !== '') {
+      if (queryInput.includes('\0')) throw new CodekitError('搜索关键词包含非法字符', 'invalid-query', 400)
       if (queryInput.length > 512) throw new CodekitError('搜索关键词过长', 'query-too-long', 400)
       args.push('--regexp-ignore-case', '--fixed-strings', `--grep=${queryInput}`)
     }
     if (authorInput !== '' && authorInput !== '__all__') {
+      if (authorInput.includes('\0')) throw new CodekitError('作者筛选包含非法字符', 'invalid-author', 400)
       if (authorInput.length > 256) throw new CodekitError('作者筛选过长', 'author-too-long', 400)
       args.push('--fixed-strings', `--author=${authorInput}`)
     }
@@ -930,7 +980,12 @@ export function createGitService(ctx, options = {}) {
 
   async function resolveHistoryFilePath(context, rawFilePath) {
     if (typeof rawFilePath !== 'string' || rawFilePath.trim() === '') return context.repoRelativePath
-    return normalizeRelativePath(rawFilePath.trim(), false)
+    const normalized = normalizeRelativePath(rawFilePath.trim(), false)
+    const candidateAbs = path.resolve(context.repoRootReal, ...normalized.split('/'))
+    if (context.workspaceRootReal && !isInsideRoot(context.workspaceRootReal, candidateAbs, platform)) {
+      throw new CodekitError('文件路径超出当前工作区范围', 'path-outside-workspace', 403)
+    }
+    return normalized
   }
 
   async function fileCommitDiff(input = {}, callOptions = {}) {
@@ -941,9 +996,9 @@ export function createGitService(ctx, options = {}) {
     const targetPath = await resolveHistoryFilePath(context, input.filePath)
     const args = mode === 'worktree'
       ? (targetPath !== context.repoRelativePath
-        ? ['diff', '--no-color', '--no-ext-diff', '--unified=3', '-M', commit, '--', context.repoRelativePath, targetPath]
-        : ['diff', '--no-color', '--no-ext-diff', '--unified=3', commit, '--', context.repoRelativePath])
-      : ['show', '--pretty=format:', '--no-color', '--no-ext-diff', '--unified=3', '-m', '--first-parent', commit, '--', targetPath]
+        ? ['diff', '--no-color', '--no-ext-diff', '--no-textconv', '--unified=3', '-M', commit, '--', context.repoRelativePath, targetPath]
+        : ['diff', '--no-color', '--no-ext-diff', '--no-textconv', '--unified=3', commit, '--', context.repoRelativePath])
+      : ['show', '--pretty=format:', '--no-color', '--no-ext-diff', '--no-textconv', '--unified=3', '-m', '--first-parent', commit, '--', targetPath]
 
     const result = await git.streamHead(context.repoRootReal, args, {
       maxChars: DIFF_MAX_CHARS,
@@ -980,6 +1035,17 @@ export function createGitService(ctx, options = {}) {
     if (!context.isRepo) throw new CodekitError('该文件不在 Git 仓库内', 'not-git-repo', 400)
     const targetPath = await resolveHistoryFilePath(context, input.filePath)
     const spec = `${commit}:${targetPath}`
+    const typeRes = await git.safe(context.repoRootReal, ['cat-file', '-t', spec], {
+      timeoutMs: 10_000,
+      ...(callOptions.signal !== undefined ? { signal: callOptions.signal } : {}),
+    })
+    if (typeRes.aborted === true) throw new CodekitError('请求已取消', 'git-aborted', 499)
+    if (!typeRes.ok) {
+      throw new CodekitError(`无法读取该历史版本：${typeRes.summary || targetPath}`, 'revision-not-found', 404)
+    }
+    if (typeRes.stdout.trim() !== 'blob') {
+      throw new CodekitError('历史目标不是普通文件', 'not-a-file', 400)
+    }
     const sizeRes = await git.safe(context.repoRootReal, ['cat-file', '-s', spec], {
       timeoutMs: 10_000,
       ...(callOptions.signal !== undefined ? { signal: callOptions.signal } : {}),
@@ -1028,9 +1094,15 @@ export function createGitService(ctx, options = {}) {
   async function reset(input = {}) {
     const mode = input.mode === 'soft' ? 'soft' : (input.mode === 'hard' ? 'hard' : null)
     if (mode === null) throw new CodekitError('不支持的 reset 模式', 'invalid-reset-mode', 400)
+    if (mode === 'hard' && input.confirmHard !== true) {
+      throw new CodekitError('执行 hard reset 需要显式二次确认', 'hard-reset-confirmation-required', 409)
+    }
     const commit = assertCommitHash(input.commit)
     const context = await resolveGitContext(input, input.path)
     if (!context.isRepo) throw new CodekitError('该文件不在 Git 仓库内', 'not-git-repo', 400)
+    if (!isInsideRoot(context.workspaceRootReal, context.repoRootReal, platform)) {
+      throw new CodekitError('不允许重置超出当前工作区的仓库', 'repo-outside-workspace', 403)
+    }
     return withRepoLock(context.repoRootReal, async () => {
       await git.run(
         context.repoRootReal,
@@ -1048,6 +1120,7 @@ export function createGitService(ctx, options = {}) {
     if (!context.isRepo) throw new CodekitError('该文件不在 Git 仓库内', 'not-git-repo', 400)
     const name = await assertSafeRefName(context.repoRootReal, input.name, 'tag')
     const message = typeof input.message === 'string' ? input.message.trim() : ''
+    if (message.includes('\0')) throw new CodekitError('标签说明包含非法字符', 'tag-message-invalid', 400)
     if (message.length > 2048) throw new CodekitError('标签说明过长', 'tag-message-too-long', 400)
     return withRepoLock(context.repoRootReal, async () => {
       const args = message.length > 0
@@ -1064,6 +1137,9 @@ export function createGitService(ctx, options = {}) {
     if (!context.isRepo) throw new CodekitError('该文件不在 Git 仓库内', 'not-git-repo', 400)
     const name = await assertSafeRefName(context.repoRootReal, input.name, 'branch')
     const checkout = input.checkout === true
+    if (checkout && !isInsideRoot(context.workspaceRootReal, context.repoRootReal, platform)) {
+      throw new CodekitError('不允许切换超出当前工作区的仓库分支', 'repo-outside-workspace', 403)
+    }
     return withRepoLock(context.repoRootReal, async () => {
       const args = checkout ? ['checkout', '-b', name, commit] : ['branch', name, commit]
       await git.run(context.repoRootReal, args, { fallbackMessage: '创建分支失败' })

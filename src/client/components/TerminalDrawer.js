@@ -205,6 +205,7 @@ export function createTerminalDrawer(React, { Icons, PortalMenu }) {
             title: t('terminalNewMenu'),
             'aria-label': t('terminalNewMenu'),
             'aria-haspopup': 'menu',
+            disabled: menuItems.length === 0,
             onClick: openNewMenu,
           }, Icons.chevronDown(12)),
           h('button', {

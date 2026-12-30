@@ -138,6 +138,150 @@ export function globSource(rawPattern) {
   return output
 }
 
+function tokenizeGlob(rawPattern) {
+  const pattern = collapseGlobPattern(rawPattern)
+  if (pattern === null) {
+    const literal = String(rawPattern ?? '')
+    return [...literal].map(c => ({ t: 'char', c }))
+  }
+  const tokens = []
+  for (let i = 0; i < pattern.length; i += 1) {
+    const ch = pattern[i]
+    if (ch === '*') {
+      if (pattern[i + 1] === '*') {
+        if (pattern[i + 2] === '/') {
+          tokens.push({ t: 'any-deep-dir' })
+          i += 2
+        } else {
+          tokens.push({ t: 'any-deep' })
+          i += 1
+        }
+      } else {
+        tokens.push({ t: 'any-seg' })
+      }
+      continue
+    }
+    if (ch === '?') {
+      tokens.push({ t: 'one-seg' })
+      continue
+    }
+    if (ch === '[') {
+      const close = pattern.indexOf(']', i + 1)
+      if (close > i + 1) {
+        let content = pattern.slice(i + 1, close)
+        let negated = false
+        if (content.startsWith('!')) {
+          negated = true
+          content = content.slice(1)
+        }
+        const items = []
+        for (let k = 0; k < content.length; k += 1) {
+          let lo = content[k]
+          if (lo === '\\' && k + 1 < content.length) lo = content[++k]
+          if (k + 2 < content.length && content[k + 1] === '-') {
+            let hi = content[k + 2]
+            k += 2
+            if (hi === '\\' && k + 1 < content.length) hi = content[++k]
+            items.push({ lo, hi })
+          } else {
+            items.push({ lo, hi: lo })
+          }
+        }
+        tokens.push({ t: 'class', negated, items })
+        i = close
+        continue
+      }
+    }
+    if (ch === '\\' && i + 1 < pattern.length) {
+      i += 1
+      tokens.push({ t: 'char', c: pattern[i] })
+      continue
+    }
+    tokens.push({ t: 'char', c: ch })
+  }
+  return tokens
+}
+
+function classMatches(token, ch) {
+  if (ch === '/') return false
+  let hit = false
+  for (let i = 0; i < token.items.length; i += 1) {
+    const { lo, hi } = token.items[i]
+    if (ch >= lo && ch <= hi) {
+      hit = true
+      break
+    }
+  }
+  return token.negated ? !hit : hit
+}
+
+/**
+ * 线性时间 O(N×M) glob 匹配器（基于状态集 NFA，彻底杜绝灾难性正则回溯 ReDoS）。
+ * @param {string} rawPattern glob 模式。
+ * @returns {(text: string) => boolean} 匹配函数。
+ */
+export function compileGlobMatcher(rawPattern) {
+  const tokens = tokenizeGlob(rawPattern)
+  const len = tokens.length
+  const addEpsilon = state => {
+    for (let j = 0; j < len; j += 1) {
+      if (!state[j]) continue
+      const t = tokens[j].t
+      if (t === 'any-deep-dir' || t === 'any-deep' || t === 'any-seg') state[j + 1] = 1
+    }
+  }
+  return text => {
+    const str = String(text ?? '')
+    let cur = new Uint8Array(len + 1)
+    let next = new Uint8Array(len + 1)
+    cur[0] = 1
+    addEpsilon(cur)
+    for (let i = 0; i < str.length; i += 1) {
+      const ch = str[i]
+      next.fill(0)
+      let any = false
+      for (let j = 0; j < len; j += 1) {
+        if (!cur[j]) continue
+        const tok = tokens[j]
+        if (tok.t === 'any-deep-dir') {
+          next[j] = 1
+          if (ch === '/') next[j + 1] = 1
+          any = true
+        } else if (tok.t === 'any-deep') {
+          next[j] = 1
+          any = true
+        } else if (tok.t === 'any-seg') {
+          if (ch !== '/') {
+            next[j] = 1
+            any = true
+          }
+        } else if (tok.t === 'one-seg') {
+          if (ch !== '/') {
+            next[j + 1] = 1
+            any = true
+          }
+        } else if (tok.t === 'char') {
+          if (ch === tok.c) {
+            next[j + 1] = 1
+            any = true
+          }
+        } else if (tok.t === 'class') {
+          if (classMatches(tok, ch)) {
+            next[j + 1] = 1
+            any = true
+          }
+        }
+      }
+      if (!any) return false
+      const tmp = cur
+      cur = next
+      next = tmp
+      addEpsilon(cur)
+    }
+    return cur[len] === 1
+  }
+}
+
 /**
  * 编译搜索词。整词匹配用非捕获组包裹，保留用户捕获组编号。
  * @param {{ query?: unknown, caseSensitive?: boolean, wholeWord?: boolean, regex?: boolean }} options 选项。
@@ -368,14 +512,10 @@ function normalizeGlobToken(token) {
 function makeFilterRule(token) {
   const pattern = normalizeGlobToken(token)
   if (pattern.length === 0) return null
-  try {
-    return {
-      pattern,
-      matchBase: !pattern.includes('/'),
-      regex: new RegExp(`^${globSource(pattern)}$`, 'u'),
-    }
-  } catch {
-    return null
+  return {
+    pattern,
+    matchBase: !pattern.includes('/'),
+    match: compileGlobMatcher(pattern),
   }
 }
 
@@ -399,14 +539,14 @@ export function parseSearchFilters(includeText, excludeText) {
       if (workspaceName.length > 0) workspaceNames.push(workspaceName)
       continue
     }
-    token = token.replace(/^!+/u, '')
+    token = unquote(token).replace(/^!+/u, '')
     const rule = makeFilterRule(token)
     if (rule !== null) includeRules.push(rule)
   }
   for (const raw of String(excludeText ?? '').split(/[,\n]/u)) {
     let token = raw.trim()
     if (token.length === 0) continue
-    token = token.replace(/^!+/u, '')
+    token = unquote(token).replace(/^!+/u, '')
     const rule = makeFilterRule(token)
     if (rule !== null) excludeRules.push(rule)
   }
@@ -414,11 +554,8 @@ export function parseSearchFilters(includeText, excludeText) {
 }
 
 function ruleMatches(rule, relativePath) {
-  if (rule.matchBase) {
-    const slash = relativePath.lastIndexOf('/')
-    return rule.regex.test(relativePath.slice(slash + 1))
-  }
-  return rule.regex.test(relativePath)
+  const target = rule.matchBase ? relativePath.slice(relativePath.lastIndexOf('/') + 1) : relativePath
+  return typeof rule.match === 'function' ? rule.match(target) : rule.regex.test(target)
 }
 
 /** 判断工作区相对路径是否满足包含/排除过滤。 */

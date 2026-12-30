@@ -210,12 +210,12 @@ export function createSearchService(ctx, options = {}) {
       }
     }
     for (const rule of prepared.filters.includeRules) {
-      args.push('--glob', rule.pattern)
+      args.push(`--glob=${rule.pattern}`)
     }
     for (const rule of prepared.filters.excludeRules) {
-      args.push('--glob', `!${rule.pattern}`)
+      args.push(`--glob=!${rule.pattern}`)
     }
-    args.push('-e', prepared.query, '--', targetArg)
+    args.push(`--regexp=${prepared.query}`, '--', targetArg)
     return args
   }
 
@@ -405,8 +405,11 @@ export function createSearchService(ctx, options = {}) {
   }
 
   async function readGitignoreRules(absoluteDir, relativeDir) {
+    const ignorePath = path.join(absoluteDir, '.gitignore')
     try {
-      const content = await fsImpl.readFile(path.join(absoluteDir, '.gitignore'), 'utf8')
+      const stats = await fsImpl.lstat(ignorePath)
+      if (!stats.isFile() || stats.isSymbolicLink() || stats.size > 256 * 1024) return []
+      const content = await fsImpl.readFile(ignorePath, 'utf8')
       return parseGitignore(content, relativeDir)
     } catch {
       return []
@@ -756,9 +759,11 @@ export function createSearchService(ctx, options = {}) {
         `.dsh-codekit-replace-${process.pid}-${Date.now()}-${tempSequence}.tmp`,
       )
       let tempHandle = null
+      let tempCreated = false
       let renamed = false
       try {
         tempHandle = await fsImpl.open(tempPath, 'wx')
+        tempCreated = true
         await writeFully(tempHandle, nextBuffer)
         if (process.platform !== 'win32' && typeof tempHandle.chmod === 'function') {
           await tempHandle.chmod(origMode & 0o777).catch(() => {})
@@ -785,7 +790,7 @@ export function createSearchService(ctx, options = {}) {
         renamed = true
       } finally {
         if (tempHandle !== null) await tempHandle.close().catch(() => {})
-        if (!renamed) await fsImpl.unlink(tempPath).catch(() => {})
+        if (tempCreated && !renamed) await fsImpl.unlink(tempPath).catch(() => {})
       }
       return { workspaceId: workspace.id, relativePath: file.relativePath, changed: true, replacements: count, reason: null }
     } finally {
@@ -799,16 +804,24 @@ export function createSearchService(ctx, options = {}) {
    * - `mode: 'matches'`：按精确匹配列表批量替换（用于存在被忽略条目的文件）；
    * - `mode: 'files'`（默认）：替换列表中每个文件的全部匹配。
    */
-  async function replace(input = {}) {
+  async function replace(input = {}, callOptions = {}) {
     ensureNotDisposed()
+    const signal = callOptions?.signal
     if (typeof input.replacement !== 'string') throw new CodekitError('替换内容必须是字符串', 'invalid-replacement', 400)
     if (input.replacement.includes('\0')) throw new CodekitError('替换内容不能包含 NUL 字符', 'invalid-replacement', 400)
     if (input.replacement.length > 65536) throw new CodekitError('替换内容过长', 'replacement-too-long', 400)
     const prepared = prepare({ ...input, skipFiles: [], maxResults: 1 })
     const mode = input.mode === 'single' ? 'single' : (input.mode === 'matches' ? 'matches' : 'files')
     const files = []
+    const seenKeys = new Set()
+    const pushUniqueFile = item => {
+      const key = `${String(item.workspaceId ?? '')}\u0000${String(item.relativePath ?? '')}`
+      if (seenKeys.has(key)) return
+      seenKeys.add(key)
+      files.push(item)
+    }
     if (mode === 'single') {
-      files.push({
+      pushUniqueFile({
         mode: 'single',
         workspaceId: input.workspaceId,
         relativePath: input.relativePath,
@@ -832,7 +845,7 @@ export function createSearchService(ctx, options = {}) {
             expectedText: typeof item?.matchText === 'string' ? item.matchText : undefined,
           }))
           : []
-        files.push({
+        pushUniqueFile({
           mode: 'matches',
           workspaceId: file.workspaceId,
           relativePath: file.relativePath,
@@ -847,7 +860,7 @@ export function createSearchService(ctx, options = {}) {
       for (const file of input.files) {
         if (file === null || typeof file !== 'object') continue
         if (Array.isArray(file.matches) && file.matches.length > 0) {
-          files.push({
+          pushUniqueFile({
             mode: 'matches',
             workspaceId: file.workspaceId,
             relativePath: file.relativePath,
@@ -859,7 +872,7 @@ export function createSearchService(ctx, options = {}) {
             })),
           })
         } else {
-          files.push({
+          pushUniqueFile({
             mode: 'files',
             workspaceId: file.workspaceId,
             relativePath: file.relativePath,
@@ -873,6 +886,7 @@ export function createSearchService(ctx, options = {}) {
     const results = []
     for (const file of files) {
       if (disposed) throw new CodekitError('代码工作台插件已停用', 'search-disposed', 503)
+      if (signal?.aborted === true) break
       try {
         results.push(await replaceOneFile(prepared, file))
       } catch (error) {

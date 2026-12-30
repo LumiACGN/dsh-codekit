@@ -16,8 +16,8 @@ import os from 'node:os'
 import path from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 
-import { CodekitError, escapeGlobName } from './fs-utils.js'
-import { globSource } from './search-core.js'
+import { CodekitError, escapeGlobName, resolveCommandOnPath } from './fs-utils.js'
+import { compileGlobMatcher } from './search-core.js'
 import { normalizeIgnoredDirectories } from './tree.js'
 import { pathKey, resolveSessionWorkspace } from './workspaces.js'
 
@@ -126,10 +126,15 @@ function compareEntries(left, right) {
  * @param {string} [base=''] 该 `.gitignore` 所在目录的工作区相对路径。
  * @returns {object[]} 规则数组。
  */
+const MAX_GITIGNORE_BYTES = 256 * 1024
+const MAX_GITIGNORE_LINES = 2000
+
 export function parseGitignore(content, base = '') {
   const rules = []
-  for (const rawLine of String(content).replace(/^\uFEFF/u, '').split(/\r?\n/u)) {
-    let line = rawLine
+  const lines = String(content).replace(/^\uFEFF/u, '').split(/\r?\n/u)
+  const cap = Math.min(lines.length, MAX_GITIGNORE_LINES)
+  for (let i = 0; i < cap; i += 1) {
+    let line = lines[i]
     if (line.length === 0) continue
     // 去掉未转义的尾部空格。
     while (line.endsWith(' ') && !line.endsWith('\\ ')) line = line.slice(0, -1)
@@ -154,19 +159,13 @@ export function parseGitignore(content, base = '') {
     }
     if (line.length === 0) continue
     const matchBase = !anchored && !line.includes('/')
-    let regex
-    try {
-      regex = new RegExp(`^${globSource(line)}$`, 'u')
-    } catch {
-      // 极少数非法字符类按字面量处理，不影响其他规则。
-      regex = new RegExp(`^${line.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}$`, 'u')
-    }
+    const match = compileGlobMatcher(line)
     rules.push({
       negated,
       directoryOnly,
       base: normalizeIndexPath(base) ?? '',
       matchBase,
-      regex,
+      match,
       pattern: line,
     })
   }
@@ -187,14 +186,15 @@ export function isGitIgnored(relativePath, isDirectory, rules) {
     let matched = false
     if (rule.matchBase) {
       const slash = relativePath.lastIndexOf('/')
-      matched = rule.regex.test(relativePath.slice(slash + 1))
+      const baseName = relativePath.slice(slash + 1)
+      matched = typeof rule.match === 'function' ? rule.match(baseName) : rule.regex.test(baseName)
     } else {
       let relative = relativePath
       if (rule.base.length > 0) {
         if (!relative.startsWith(`${rule.base}/`)) continue
         relative = relative.slice(rule.base.length + 1)
       }
-      matched = rule.regex.test(relative)
+      matched = typeof rule.match === 'function' ? rule.match(relative) : rule.regex.test(relative)
     }
     if (matched) ignored = !rule.negated
   }
@@ -202,16 +202,22 @@ export function isGitIgnored(relativePath, isDirectory, rules) {
 }
 
 /**
- * 发现可用的高速文件工具。先 PATH，再 DSH 随附的 Windows ripgrep，最后 fd。
+ * 发现可用的高速文件工具。优先 DSH 随附的绝对路径 ripgrep，再按绝对 PATH 解析 rg / fd。
+ * 严禁在 Windows 下返回裸命令名，防止 uv_spawn 从不受信任的 cwd 劫持执行恶意二进制。
  * @param {{ env?: Record<string, string | undefined>, execPath?: string, resourcesPath?: string }} [options] 选项。
  * @returns {{ kind: 'rg' | 'fd', command: string, label: string }[]} 候选工具。
  */
 export function discoverFileTools(options = {}) {
   const env = options.env ?? process.env
-  const candidates = [
-    { kind: 'rg', command: 'rg', label: 'rg' },
-  ]
-  const seen = new Set(['rg'])
+  const candidates = []
+  const seen = new Set()
+  const addCandidate = (kind, command, label) => {
+    if (typeof command !== 'string' || command.length === 0) return
+    const key = command.toLowerCase()
+    if (seen.has(key)) return
+    seen.add(key)
+    candidates.push({ kind, command, label })
+  }
   const execPaths = [options.execPath ?? process.execPath, env.DSH_NODE_EXECUTABLE]
   const resourceRoots = [options.resourcesPath ?? process.resourcesPath]
   for (const executable of execPaths) {
@@ -234,15 +240,15 @@ export function discoverFileTools(options = {}) {
         'bin',
         rgBinary,
       )
-      const key = bundled.toLowerCase()
-      if (!seen.has(key) && existsSync(bundled)) {
-        seen.add(key)
-        candidates.push({ kind: 'rg', command: bundled, label: 'rg (bundled)' })
-      }
+      if (existsSync(bundled)) addCandidate('rg', bundled, 'rg (bundled)')
     }
   }
-  candidates.push({ kind: 'fd', command: 'fd', label: 'fd' })
-  candidates.push({ kind: 'fd', command: 'fdfind', label: 'fdfind' })
+  const pathRg = resolveCommandOnPath('rg', { env, platform: process.platform })
+  if (pathRg !== null) addCandidate('rg', pathRg, 'rg')
+  const pathFd = resolveCommandOnPath('fd', { env, platform: process.platform })
+  if (pathFd !== null) addCandidate('fd', pathFd, 'fd')
+  const pathFdFind = resolveCommandOnPath('fdfind', { env, platform: process.platform })
+  if (pathFdFind !== null) addCandidate('fd', pathFdFind, 'fdfind')
   return candidates
 }
 
@@ -265,7 +271,7 @@ function toolArguments(kind, ignoredDirectories) {
     return args
   }
   const args = ['--type', 'file', '--hidden', '--no-require-git', '--print0', '--color', 'never']
-  for (const name of ignoredDirectories) args.push('--exclude', name)
+  for (const name of ignoredDirectories) args.push(`--exclude=${escapeGlobName(name)}`)
   return args
 }
 
@@ -354,7 +360,11 @@ export function createPathIndexService(ctx, options = {}) {
   }
 
   /** 主动逐出内存中当前工作区的路径索引，并中止任何后台扫描子进程。 */
-  function evict() {
+  function evict(expectedWorkspaceId = null) {
+    if (typeof expectedWorkspaceId === 'string' && expectedWorkspaceId.length > 0
+      && activeWorkspace !== null && activeWorkspace.id !== expectedWorkspaceId) {
+      return false
+    }
     abortInFlight()
     activeWorkspace = null
     activeWorkspaceKey = null
@@ -365,6 +375,7 @@ export function createPathIndexService(ctx, options = {}) {
     lastBuildError = null
     lastCacheError = null
     state = emptyState()
+    return true
   }
 
   function selectWorkspace(workspace) {
@@ -661,11 +672,17 @@ export function createPathIndexService(ctx, options = {}) {
     let truncated = false
     const stack = [{ relative: '', rules: [] }]
     const readIgnore = async relativePath => {
+      const ignorePath = path.join(root, ...relativePath.split('/').filter(Boolean), '.gitignore')
       try {
-        const content = await fsImpl.readFile(path.join(root, ...relativePath.split('/').filter(Boolean), '.gitignore'), 'utf8')
+        const stats = await fsImpl.lstat(ignorePath)
+        if (!stats.isFile() || stats.isSymbolicLink() || stats.size > MAX_GITIGNORE_BYTES) return []
+        const content = await fsImpl.readFile(ignorePath, 'utf8')
         return parseGitignore(content, relativePath)
       } catch (error) {
-        if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return []
+        if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR' || error?.code === 'EISDIR'
+          || error?.code === 'EACCES' || error?.code === 'EPERM') {
+          return []
+        }
         throw error
       }
     }
@@ -816,8 +833,10 @@ export function createPathIndexService(ctx, options = {}) {
     ensureNotDisposed()
     selectWorkspace(workspace)
     if (workspace === null) return makeSnapshot(false)
+    const expectedKey = pathKey(workspace.path)
     await loadCache()
     ensureNotDisposed()
+    if (activeWorkspaceKey !== expectedKey) return makeSnapshot(false)
     if (!buildAttempted) {
       buildAttempted = true
       queueRebuild().catch(() => {})
@@ -838,10 +857,13 @@ export function createPathIndexService(ctx, options = {}) {
     ensureNotDisposed()
     selectWorkspace(workspace)
     if (workspace === null) return makeSnapshot(false)
+    const expectedKey = pathKey(workspace.path)
     await loadCache()
     ensureNotDisposed()
+    if (activeWorkspaceKey !== expectedKey) return makeSnapshot(false)
     buildAttempted = true
     await queueRebuild()
+    if (activeWorkspaceKey !== expectedKey) return makeSnapshot(false)
     return makeSnapshot()
   }
 

@@ -100,6 +100,7 @@ export function createQuickOpenPalette(React, { Icons, FileIcon }) {
         if (event.key !== 'Escape' || event.defaultPrevented === true) return
         if (event.isComposing === true || event.keyCode === 229) return
         event.preventDefault()
+        event.stopPropagation?.()
         onClose()
       }
       window.addEventListener('keydown', onWindowKeyDown, true)
@@ -199,6 +200,10 @@ export function createQuickOpenPalette(React, { Icons, FileIcon }) {
         || t(cmd.labelKey).toLowerCase().includes(commandQuery))
       : []
 
+    React.useEffect(() => {
+      if (isCommandMode) setSelectedIndex(0)
+    }, [isCommandMode, commandQuery])
+
     const commitCommand = cmd => {
       if (!cmd) return
       onClose()
@@ -207,7 +212,9 @@ export function createQuickOpenPalette(React, { Icons, FileIcon }) {
 
     const commit = indexToOpen => {
       if (isCommandMode) {
-        commitCommand(matchedCommands[indexToOpen] ?? matchedCommands[0])
+        if (matchedCommands.length === 0) return
+        const idx = ((indexToOpen % matchedCommands.length) + matchedCommands.length) % matchedCommands.length
+        commitCommand(matchedCommands[idx])
         return
       }
       if (runtime === null) return
@@ -257,6 +264,7 @@ export function createQuickOpenPalette(React, { Icons, FileIcon }) {
         }
         if (event.key === 'Escape') {
           event.preventDefault()
+          event.stopPropagation?.()
           onClose()
         }
         return
@@ -279,6 +287,7 @@ export function createQuickOpenPalette(React, { Icons, FileIcon }) {
       }
       if (event.key === 'Escape') {
         event.preventDefault()
+        event.stopPropagation?.()
         onClose()
       }
     }
@@ -393,6 +402,7 @@ export function createQuickOpenPalette(React, { Icons, FileIcon }) {
         if (event.isComposing === true || event.keyCode === 229) return
         if (event.key === 'Escape' && event.defaultPrevented !== true) {
           event.preventDefault()
+          event.stopPropagation?.()
           onClose()
           return
         }
@@ -428,7 +438,9 @@ export function createQuickOpenPalette(React, { Icons, FileIcon }) {
         'aria-expanded': true,
         'aria-controls': 'dck-quick-listbox',
         'aria-autocomplete': 'list',
-        'aria-activedescendant': results.length > 0 ? `dck-quick-opt-${selectedIndex}` : undefined,
+        'aria-activedescendant': isCommandMode
+          ? (matchedCommands.length > 0 ? `dck-quick-opt-${selectedIndex % matchedCommands.length}` : undefined)
+          : (results.length > 0 ? `dck-quick-opt-${selectedIndex}` : undefined),
         autoComplete: 'off',
         spellCheck: false,
         onChange: event => setQuery(event.target.value),
@@ -445,7 +457,7 @@ export function createQuickOpenPalette(React, { Icons, FileIcon }) {
         ? h('span', { className: 'dck-spinner', 'aria-hidden': true })
         : Icons.refresh(14)),
     ),
-    parsedQuery.line !== null && parsedQuery.lineOnly !== true
+    !isCommandMode && parsedQuery.line !== null && parsedQuery.lineOnly !== true
       ? h('div', { className: 'dck-quick-linehint', role: 'status' }, t('quickLineJumpNamed', { line: parsedQuery.line }))
       : null,
     h('div', {

@@ -9,9 +9,7 @@ export {
   makeMatchSnippet,
   parseSearchFilters,
   pathMatchesFilters,
-  replaceAllInLine,
   replaceAllInText,
+  replaceMatchesInText,
   replaceSingleInText,
-  replacementForMatch,
-  workspaceMatchesFilters,
 } from '../../host/search-core.js'

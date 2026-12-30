@@ -342,6 +342,7 @@ export function createController({
   let terminalRuntimeModule = null
   let terminalShellsPromise = null
   let pathIndexPromise = null
+  let pathIndexAbort = null
   let pathIndexTimer = null
   let pathIndexEpoch = 0
   let releasePathIndexRequested = false
@@ -871,8 +872,11 @@ export function createController({
       return false
     }
     const sourceText = wholeDoc ? (editorManager?.getRawText?.(targetId) ?? '') : selected
+    const epoch = lifecycleEpoch
     try {
       const mod = await loadDevtoolsRuntime()
+      if (disposed || epoch !== lifecycleEpoch) return false
+      if (!wholeDoc && (editorManager?.getSelectedText?.(targetId) ?? '') !== sourceText) return false
       const result = mod.applyInPlaceTransform(actionId, sourceText)
       const ok = editorManager?.replaceSelectionText?.(targetId, result, { wholeDocument: wholeDoc }) === true
       if (ok) flashFileNotice(t('dtTransformApplied'), 'success')
@@ -1094,19 +1098,29 @@ export function createController({
 
   async function prefetchPathIndex() {
     if (disposed || pathIndexPromise !== null) return
+    const abort = new AbortController()
+    pathIndexAbort = abort
     try {
-      await request('pathIndex', { includeFiles: false })
+      await request('pathIndex', { includeFiles: false }, { signal: abort.signal })
     } catch {
       // 预取只用于触发宿主缓存读取与后台重建。
+    } finally {
+      if (pathIndexAbort === abort) pathIndexAbort = null
     }
   }
 
   function releasePathIndex() {
     if (disposed) return
-    if (pathIndexPromise !== null || store.getState().pathIndex.building === true) {
-      releasePathIndexRequested = true
-      return
+    if (pathIndexTimer !== null) {
+      clearTimeout(pathIndexTimer)
+      pathIndexTimer = null
     }
+    if (pathIndexAbort !== null) {
+      pathIndexAbort.abort()
+      pathIndexAbort = null
+    }
+    pathIndexEpoch += 1
+    pathIndexPromise = null
     releasePathIndexRequested = false
     clearPathIndexState()
   }
@@ -1134,8 +1148,10 @@ export function createController({
       payload.sinceRevision = current.revision
     }
     const pending = (async () => {
+      const abort = new AbortController()
+      pathIndexAbort = abort
       try {
-        const data = await request('pathIndex', payload)
+        const data = await request('pathIndex', payload, { signal: abort.signal })
         if (disposed || epoch !== pathIndexEpoch) return store.getState().pathIndex
         let next = null
         store.setState(prev => {
@@ -1146,7 +1162,7 @@ export function createController({
           schedulePathIndexPoll(epoch)
         } else if (metadataOnly && !releasePathIndexRequested && (next?.files.length === 0 || (Number.isSafeInteger(data?.revision) && data.revision !== current.revision))) {
           // 后台构建结束或 revision 前进后，只拉一次完整文件列表。
-          const full = await request('pathIndex', hasLocalFiles ? { sinceRevision: current.revision } : {})
+          const full = await request('pathIndex', hasLocalFiles ? { sinceRevision: current.revision } : {}, { signal: abort.signal })
           if (!disposed && epoch === pathIndexEpoch) {
             store.setState(prev => {
               next = pathIndexStateFrom(full, prev.pathIndex)
@@ -1156,7 +1172,7 @@ export function createController({
         }
         return next
       } catch (error) {
-        if (disposed || epoch !== pathIndexEpoch) return store.getState().pathIndex
+        if (disposed || epoch !== pathIndexEpoch || error?.name === 'AbortError') return store.getState().pathIndex
         let next = null
         store.setState(prev => {
           next = {
@@ -1169,6 +1185,7 @@ export function createController({
         })
         return next
       } finally {
+        if (pathIndexAbort === abort) pathIndexAbort = null
         if (pathIndexPromise === pending) {
           pathIndexPromise = null
           settlePathIndexRelease()
@@ -1198,8 +1215,10 @@ export function createController({
         error: null,
       },
     }))
+    const abort = new AbortController()
+    pathIndexAbort = abort
     try {
-      const data = await request('refreshPathIndex', {})
+      const data = await request('refreshPathIndex', {}, { signal: abort.signal })
       if (disposed || epoch !== pathIndexEpoch) return store.getState().pathIndex
       let next = null
       store.setState(prev => {
@@ -1209,7 +1228,7 @@ export function createController({
       settlePathIndexRelease()
       return next
     } catch (error) {
-      if (disposed || epoch !== pathIndexEpoch) return store.getState().pathIndex
+      if (disposed || epoch !== pathIndexEpoch || error?.name === 'AbortError') return store.getState().pathIndex
       let next = null
       store.setState(prev => {
         next = {
@@ -1222,6 +1241,8 @@ export function createController({
       })
       settlePathIndexRelease()
       return next
+    } finally {
+      if (pathIndexAbort === abort) pathIndexAbort = null
     }
   }
 
@@ -1622,8 +1643,12 @@ export function createController({
     for (const tab of snapshot.tabs) {
       const file = snapshot.files[tab.id]
       if (file?.status !== 'text') continue
-      if (file.editorReady !== true || editorManager === null || typeof editorManager.getRawText !== 'function') continue
-      const raw = editorManager.getRawText(tab.id)
+      let raw = null
+      if (file.editorReady === true && editorManager !== null && typeof editorManager.getRawText === 'function') {
+        raw = editorManager.getRawText(tab.id)
+      } else if (file.dirty === true && typeof file.text === 'string') {
+        raw = file.text
+      }
       if (typeof raw === 'string') {
         openTexts.push({ tab, text: raw })
         skipFiles.push({ workspaceId: tab.workspaceId, relativePath: tab.path })
@@ -1918,6 +1943,7 @@ export function createController({
     const tab = state.tabs.find(item => item.id === id)
     const file = state.files[id]
     if (tab === undefined) return null
+    if (file?.evicted === true && file.dirty !== true) return null
     if (file?.status !== 'text' || file.editorReady !== true || editorManager === null
       || typeof editorManager.getRawText !== 'function' || typeof editorManager.setText !== 'function') {
       return { blocked: true, id }
@@ -2111,6 +2137,7 @@ export function createController({
         if (text === null) {
           try {
             const read = await request('readFile', { workspaceId: match.workspaceId, path: match.relativePath })
+            if (disposed || epoch !== searchEpoch) return true
             if (read?.kind === 'text' && typeof read.text === 'string') text = read.text
           } catch {
             // 读取失败时退化为移除当前匹配。
@@ -2350,12 +2377,15 @@ export function createController({
           for (const file of closedFiles) succeededFileIds.add(nodeKey(file.workspaceId, file.relativePath))
         }
       }
+      if (disposed || epoch !== searchEpoch) return
       let localChanged = 0
       let localMatches = 0
       for (const target of localTargets) {
+        const freshOpen = openDocumentForReplacement(target.file.workspaceId, target.file.relativePath)
+        if (freshOpen === null || freshOpen.blocked === true) continue
         const outcome = target.exact
-          ? applyOpenReplacement(target.open, 'matches', target.file.matches)
-          : applyOpenReplacement(target.open, 'all')
+          ? applyOpenReplacement(freshOpen, 'matches', target.file.matches)
+          : applyOpenReplacement(freshOpen, 'all')
         if (outcome.changed) {
           localChanged += 1
           localMatches += outcome.replacements
@@ -2698,18 +2728,23 @@ export function createController({
     const plans = []
     for (const tab of initial.tabs) {
       if (tab.workspaceId !== workspaceId) continue
+      const kind = tab.kind ?? 'file'
+      if (kind === 'revision') continue
       if (tab.path !== oldPath && !(isFolder && tab.path.startsWith(`${oldPath}/`))) continue
       const suffix = tab.path.slice(oldPath.length)
       const nextPath = `${newPath}${suffix}`
+      const nextFileId = nodeKey(workspaceId, nextPath)
       plans.push({
+        kind,
         oldId: tab.id,
-        newId: nodeKey(workspaceId, nextPath),
+        newId: kind === 'history' ? `history:${nextFileId}` : nextFileId,
         nextPath,
         kept: false,
         reload: false,
       })
     }
     for (const plan of plans) {
+      if (plan.kind !== 'file') continue
       const file = initial.files[plan.oldId]
       const ready = file?.status === 'text' && file.editorReady === true && editorManager !== null
       if (!ready) {
@@ -2738,7 +2773,7 @@ export function createController({
     for (const plan of plans) idMap.set(plan.oldId, plan.kept ? plan.oldId : plan.newId)
     const latest = store.getState()
     for (const plan of plans) {
-      if (plan.reload) {
+      if (plan.kind === 'file' && plan.reload) {
         const abort = fileAborts.get(plan.oldId)
         if (abort !== undefined) {
           abort.abort()
@@ -2750,6 +2785,27 @@ export function createController({
     }
     for (const [oldId, newId] of idMap) {
       if (oldId === newId) continue
+      const plan = plans.find(item => item.oldId === oldId)
+      if (plan?.kind === 'history') {
+        if (historyAborts.has(oldId)) {
+          historyAborts.set(newId, historyAborts.get(oldId))
+          historyAborts.delete(oldId)
+        }
+        if (historyDiffAborts.has(oldId)) {
+          historyDiffAborts.set(newId, historyDiffAborts.get(oldId))
+          historyDiffAborts.delete(oldId)
+        }
+        continue
+      }
+      invalidateBlameCacheForTab(oldId)
+      if (evictedCursors.has(oldId)) {
+        evictedCursors.set(newId, evictedCursors.get(oldId))
+        evictedCursors.delete(oldId)
+      }
+      if (lastCursorByTab.has(oldId)) {
+        lastCursorByTab.set(newId, lastCursorByTab.get(oldId))
+        lastCursorByTab.delete(oldId)
+      }
       if (editorOwners.has(oldId)) {
         editorOwners.set(newId, editorOwners.get(oldId))
         editorOwners.delete(oldId)
@@ -2776,8 +2832,18 @@ export function createController({
     const tabs = latest.tabs.map(tab => {
       const plan = plans.find(item => item.oldId === tab.id)
       if (plan === undefined) return { ...tab, id: idMap.get(tab.id) ?? tab.id }
+      if (plan.kind === 'history') {
+        const nextBase = baseNameOf(plan.nextPath)
+        return { ...tab, id: plan.newId, path: plan.nextPath, targetName: nextBase, name: t('historyTabTitle', { name: nextBase }) }
+      }
       return { ...tab, id: idMap.get(tab.id) ?? tab.id, path: plan.nextPath, name: baseNameOf(plan.nextPath) }
     })
+    const historyTabs = {}
+    for (const [id, hist] of Object.entries(latest.historyTabs)) {
+      const nextId = idMap.get(id) ?? id
+      const plan = plans.find(item => item.oldId === id)
+      historyTabs[nextId] = plan?.kind === 'history' ? { ...hist, path: plan.nextPath, name: baseNameOf(plan.nextPath) } : hist
+    }
     const files = {}
     for (const [id, file] of Object.entries(latest.files)) {
       const plan = plans.find(item => item.oldId === id)
@@ -2799,7 +2865,10 @@ export function createController({
       ? latest.activeTabId
       : (idMap.get(latest.activeTabId) ?? latest.activeTabId)
     const nodes = remapNodesForRename(latest.nodes, workspaceId, oldPath, newPath)
-    store.setState({ tabs, files, activeTabId, nodes, inlineEdit: null, contextMenu: null })
+    dismissSelectionCapsule()
+    dismissBlameHover()
+    closeEditorContextMenu()
+    store.setState({ tabs, files, historyTabs, activeTabId, nodes, inlineEdit: null, contextMenu: null })
     requestTreeFocus(workspaceId, newPath)
     if (activeWorkspaceKey) dirtyDrafts.rename(activeWorkspaceKey, oldPath, newPath, isFolder)
     updateRecentAfterRename(workspaceId, oldPath, newPath, isFolder)
@@ -2847,6 +2916,7 @@ export function createController({
       }
     }
     store.setState(prev => ({ inlineEdit: prev.inlineEdit === null ? null : { ...prev.inlineEdit, busy: true, error: null } }))
+    const epoch = lifecycleEpoch
     try {
       if (inline.mode === 'rename') {
         const data = await request('renameEntry', {
@@ -2854,7 +2924,7 @@ export function createController({
           relativePath: inline.targetPath,
           newName: checked.value,
         })
-        if (disposed) return false
+        if (disposed || epoch !== lifecycleEpoch) return false
         const refreshed = await applyRenameResult(data)
         if (!refreshed) flashFileNotice(t('fileOpRenameRefreshFailed', { name: data.newPath }), 'error')
         else if (!data.indexWarning) flashFileNotice(t('fileOpRenamed', { name: data.newPath }), 'success')
@@ -2867,7 +2937,7 @@ export function createController({
         name: checked.value,
         kind,
       })
-      if (disposed) return false
+      if (disposed || epoch !== lifecycleEpoch) return false
       store.setState({ inlineEdit: null })
       const refreshed = await refreshDirectoryLocal(inline.workspaceId, inline.parentPath)
       if (kind === 'file') {
@@ -2962,13 +3032,14 @@ export function createController({
       return false
     }
     store.setState(prev => (prev.pendingDelete === null ? {} : { pendingDelete: { ...prev.pendingDelete, ...liveStats, busy: true, error: null } }))
+    const epoch = lifecycleEpoch
     try {
       const result = await request('deleteEntry', {
         workspaceId: pending.workspaceId,
         relativePath: pending.relativePath,
         confirmPermanent: pending.trashSupported !== true,
       })
-      if (disposed) return false
+      if (disposed || epoch !== lifecycleEpoch) return false
       const affected = new Set(liveStats.affectedTabIds)
       if (affected.size > 0) closeTabsNow(affected)
       if (activeWorkspaceKey) dirtyDrafts.deleteUnder(activeWorkspaceKey, pending.relativePath, pending.kind === 'folder')
@@ -3322,8 +3393,8 @@ export function createController({
 
   function captureSnapshotAndDrafts() {
     const wsKey = activeWorkspaceKey
-    if (!wsKey) return
     const state = store.getState()
+    if (!wsKey || state.sleeping || !state.booted || state.loading || !state.bound || state.workspace === null) return
     const expandedPaths = []
     for (const node of Object.values(state.nodes)) {
       if (node.kind === 'directory' && node.expanded && node.path !== '') {
@@ -3343,9 +3414,14 @@ export function createController({
       else if (evicted) cursors[tab.path] = evicted
       const file = state.files[tab.id]
       if (file?.dirty === true && file.editorReady === true && editorManager !== null) {
-        const rawText = editorManager.getRawText?.(tab.id)
-        if (typeof rawText === 'string') {
-          dirtyDrafts.set(wsKey, tab.path, { text: rawText, mtimeMs: file.mtimeMs ?? 0 })
+        const draftText = typeof editorManager.getText === 'function'
+          ? editorManager.getText(tab.id)
+          : editorManager.getRawText?.(tab.id)
+        if (typeof draftText === 'string') {
+          const saved = dirtyDrafts.set(wsKey, tab.path, { text: draftText, mtimeMs: file.mtimeMs ?? 0 })
+          if (saved?.saved === false) {
+            flashFileNotice(t('fileOpError', { message: `${tab.name}: ${saved.reason}` }), 'error')
+          }
         }
       }
     }
@@ -3376,6 +3452,10 @@ export function createController({
     historyAborts.clear()
     for (const abort of historyDiffAborts.values()) abort.abort()
     historyDiffAborts.clear()
+    if (pathIndexAbort !== null) {
+      pathIndexAbort.abort()
+      pathIndexAbort = null
+    }
     if (pathIndexTimer !== null) {
       clearTimeout(pathIndexTimer)
       pathIndexTimer = null
@@ -3383,9 +3463,48 @@ export function createController({
     pathIndexEpoch += 1
     pathIndexPromise = null
     releasePathIndexRequested = false
+    // 复位在途瞬态 loading 标记，避免短时隐藏 (<5s) 唤醒后永远停留在 loading 状态。
+    store.setState(prev => {
+      let nodesChanged = false
+      const nodes = { ...prev.nodes }
+      for (const [k, n] of Object.entries(nodes)) {
+        if (n?.loading) {
+          nodes[k] = { ...n, loading: false }
+          nodesChanged = true
+        }
+      }
+      let filesChanged = false
+      const files = { ...prev.files }
+      for (const [id, f] of Object.entries(files)) {
+        if (f?.status === 'loading') {
+          files[id] = { ...f, status: 'text', editorReady: false, evicted: true }
+          filesChanged = true
+        }
+      }
+      let histChanged = false
+      const historyTabs = { ...prev.historyTabs }
+      for (const [id, h] of Object.entries(historyTabs)) {
+        if (h?.loading || h?.diff?.loading) {
+          historyTabs[id] = {
+            ...h,
+            loading: false,
+            ...(h.diff?.loading ? { diff: { ...h.diff, loading: false } } : {}),
+          }
+          histChanged = true
+        }
+      }
+      const patch = {}
+      if (nodesChanged) patch.nodes = nodes
+      if (filesChanged) patch.files = files
+      if (histChanged) patch.historyTabs = historyTabs
+      if (prev.search.status === 'searching') patch.search = { ...prev.search, status: 'idle' }
+      if (prev.pathIndex.building) patch.pathIndex = { ...prev.pathIndex, building: false }
+      return patch
+    })
   }
 
   function teardownWorkspaceResources({ keepTerminals = false, clearWorkspace = false } = {}) {
+    const prevWorkspaceId = store.getState().workspace?.id ?? null
     abortInFlightBackgroundWork()
     if (editorManager !== null) {
       editorManager.dispose()
@@ -3402,7 +3521,9 @@ export function createController({
     nonGitDirs.clear()
     lastCursorByTab.clear()
     evictedCursors.clear()
-    void Promise.resolve(rawRequest('evictPathIndex', {})).catch(() => {})
+    if (prevWorkspaceId) {
+      void Promise.resolve(rawRequest('evictPathIndex', { workspaceId: prevWorkspaceId })).catch(() => {})
+    }
     if (!keepTerminals) {
       for (const abort of terminalStreams.values()) abort.abort()
       terminalStreams.clear()
@@ -3420,7 +3541,7 @@ export function createController({
     store.setState(prev => ({
       ...(clearWorkspace ? { workspace: null, bound: false, booted: true, loading: false, error: null } : {}),
       sleeping: !clearWorkspace,
-      nodes: clearWorkspace ? {} : {},
+      nodes: {},
       tabs: [],
       activeTabId: null,
       files: {},
@@ -3462,6 +3583,7 @@ export function createController({
       },
       search: {
         ...prev.search,
+        ...(clearWorkspace ? { query: '', scopePathPrefix: '', include: '', exclude: '' } : {}),
         status: 'idle',
         groups: [],
         totalMatches: 0,
@@ -3480,7 +3602,7 @@ export function createController({
 
   function sleepNow() {
     clearSleepTimer()
-    if (disposed || !activeWorkspaceKey) return
+    if (disposed || !activeWorkspaceKey || store.getState().sleeping) return
     captureSnapshotAndDrafts()
     teardownWorkspaceResources({ keepTerminals: true, clearWorkspace: false })
   }
@@ -3489,9 +3611,7 @@ export function createController({
     const wsKey = normalizeWorkspaceKey(workspace.path)
     const snap = wsKey ? snapshotLru.get(wsKey) : null
     if (snap === null) return
-    if (snap.searchQuery && store.getState().search.query !== snap.searchQuery) {
-      store.setState(prev => ({ search: { ...prev.search, query: snap.searchQuery } }))
-    }
+    store.setState(prev => ({ search: { ...prev.search, query: snap.searchQuery ?? '' } }))
     const sortedExpanded = [...snap.expandedPaths].sort((a, b) => a.split('/').length - b.split('/').length)
     for (const relPath of sortedExpanded) {
       if (disposed || epoch !== lifecycleEpoch || generation.epoch !== treeEpoch) return
@@ -3597,6 +3717,7 @@ export function createController({
       abortInFlightBackgroundWork()
       store.setState({ visible: false, activeChatId: nextChatId })
       clearSleepTimer()
+      if (store.getState().sleeping) return
       if (sleepIdleMs <= 0) {
         sleepNow()
       } else {
@@ -3624,9 +3745,12 @@ export function createController({
       clearSleepTimer()
       const wasSleeping = cur.sleeping
       store.setState({ visible: true, activeChatId: nextChatId })
-      if (wasSleeping) {
+      if (wasSleeping || !cur.booted || cur.loading) {
         lifecycleEpoch += 1
         void hydrateCurrentWorkspace(lifecycleEpoch)
+      } else if (cur.activeTabId !== null) {
+        const activeFile = cur.files[cur.activeTabId]
+        if (activeFile?.evicted === true) activateTab(cur.activeTabId)
       }
       return
     }
@@ -3846,6 +3970,8 @@ export function createController({
       const savedPos = evictedCursors.get(id)
       if (savedPos?.line > 1) pendingRevealLines.set(id, savedPos.line)
       void loadFile(id, tab.workspaceId, tab.path)
+    } else if (tab.kind === 'revision' && (file === undefined || file.evicted === true || file.status === 'error')) {
+      void openRevisionTab({ workspaceId: tab.workspaceId, path: tab.path, name: tab.name, commit: tab.commit, filePath: tab.path })
     }
   }
 
@@ -3874,7 +4000,9 @@ export function createController({
       lastCursorByTab.delete(id)
       evictedCursors.delete(id)
       const closingTab = store.getState().tabs.find(tab => tab.id === id)
-      if (closingTab && activeWorkspaceKey) dirtyDrafts.delete(activeWorkspaceKey, closingTab.path)
+      if (closingTab && (closingTab.kind ?? 'file') === 'file' && activeWorkspaceKey) {
+        dirtyDrafts.delete(activeWorkspaceKey, closingTab.path)
+      }
       invalidateBlameCacheForTab(id)
       if (editorManager !== null) editorManager.closeTab(id)
       editorOwners.delete(id)
@@ -4012,6 +4140,9 @@ export function createController({
       let current = store.getState()
       if (fileSequences.get(id) !== sequence || !current.tabs.some(tab => tab.id === id)) return
       const manager = ensureEditorManager(runtime)
+      // 强制清理可能残留的旧编辑器文档（例如 git reset 后重载已打开的干净标签），避免显示旧代码配新 mtimeMs。
+      if (typeof manager.closeTab === 'function') manager.closeTab(id)
+      editorOwners.delete(id)
       const info = await manager.openTab({
         id,
         path,
@@ -4147,6 +4278,7 @@ export function createController({
     const snapshot = manager.getSnapshot(id)
     const text = manager.getText(id)
     if (snapshot === null || typeof text !== 'string') return false
+    const epoch = lifecycleEpoch
     patchFile(id, { saving: true, saveError: null, saveErrorCode: null })
     try {
       const data = await request('saveFile', {
@@ -4155,7 +4287,7 @@ export function createController({
         text,
         expectedMtimeMs: file.mtimeMs,
       })
-      if (disposed) return false
+      if (disposed || epoch !== lifecycleEpoch || editorManager !== manager) return false
       const current = store.getState()
       if (!current.tabs.some(item => item.id === id) || current.files[id] === undefined) return false
       manager.markSaved(id, snapshot)
@@ -4202,9 +4334,13 @@ export function createController({
       store.setState({ activeTabId: id })
     }
     const current = store.getState().files[id]
-    if (current !== undefined && current.status !== 'error') {
+    if (current !== undefined && current.status !== 'error' && current.evicted !== true) {
       if (current.status === 'text') recordRecentFile(node.workspaceId, node.path, node.name)
       return
+    }
+    if (current?.evicted === true && !pendingRevealLines.has(id)) {
+      const savedPos = evictedCursors.get(id)
+      if (savedPos?.line > 1) pendingRevealLines.set(id, savedPos.line)
     }
     await loadFile(id, node.workspaceId, node.path)
   }
@@ -4452,7 +4588,7 @@ export function createController({
     } else {
       store.setState({ activeTabId: tabId })
       const existing = store.getState().files[tabId]
-      if (existing !== undefined && existing.status !== 'error') return true
+      if (existing !== undefined && existing.status !== 'error' && existing.evicted !== true) return true
     }
     const sequence = fileSequence + 1
     fileSequence = sequence
@@ -4524,6 +4660,7 @@ export function createController({
           path: action.path,
           commit: action.commit,
           mode: action.action,
+          ...(action.action === 'hard' ? { confirmHard: true } : {}),
         })
         clearWorkspaceBlameCache(action.workspaceId)
         const state = store.getState()
@@ -4630,6 +4767,9 @@ export function createController({
     if (typeof pending === 'string' && pending.length > 0) {
       terminalPendingWrites.delete(sessionId)
       instance.write(pending)
+    } else if (!terminalStreams.has(sessionId)) {
+      const exists = store.getState().terminal.sessions.some(item => item.sessionId === sessionId && !item.exited)
+      if (exists) startTerminalStream(sessionId, { replay: true })
     }
   }
 
@@ -4637,12 +4777,12 @@ export function createController({
     terminalInstances.delete(sessionId)
   }
 
-  function startTerminalStream(sessionId) {
+  function startTerminalStream(sessionId, { replay = false } = {}) {
     const previous = terminalStreams.get(sessionId)
     if (previous !== undefined) previous.abort()
     const abort = new AbortController()
     terminalStreams.set(sessionId, abort)
-    void streamSearch('terminalStream', { sessionId, replay: false }, {
+    void streamSearch('terminalStream', { sessionId, replay }, {
       signal: abort.signal,
       onEvent: event => {
         if (disposed || terminalStreams.get(sessionId) !== abort) return
@@ -4664,17 +4804,18 @@ export function createController({
 
   async function createTerminalSession(options = {}) {
     if (disposed) return null
+    const epoch = lifecycleEpoch
     patchTerminal({ open: true, loadingRuntime: terminalRuntimeModule === null, runtimeError: null })
     try {
       await loadTerminalRuntime()
-      if (disposed) return null
+      if (disposed || epoch !== lifecycleEpoch) return null
       patchTerminal({ loadingRuntime: false, runtimeError: null })
     } catch (error) {
-      if (!disposed) patchTerminal({ loadingRuntime: false, runtimeError: errorText(error) })
+      if (!disposed && epoch === lifecycleEpoch) patchTerminal({ loadingRuntime: false, runtimeError: errorText(error) })
       return null
     }
     if (store.getState().terminal.shells.length === 0) await loadTerminalShells()
-    if (disposed) return null
+    if (disposed || epoch !== lifecycleEpoch) return null
     const state = store.getState()
     const activeTab = state.tabs.find(tab => tab.id === state.activeTabId) ?? null
     const workspaceId = typeof options.workspaceId === 'string' && options.workspaceId !== ''
@@ -4693,8 +4834,8 @@ export function createController({
         cols: 100,
         rows: 24,
       })
-      if (disposed) {
-        void Promise.resolve(request('terminalClose', { sessionId: session.sessionId })).catch(() => {})
+      if (disposed || epoch !== lifecycleEpoch) {
+        void Promise.resolve(rawRequest('terminalClose', { sessionId: session.sessionId })).catch(() => {})
         return null
       }
       const record = { ...session, exited: false }

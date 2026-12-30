@@ -133,11 +133,12 @@ try {
   assert.equal(mockPtys[0].killed, false, '收起面板断流不得杀掉 PTY 进程')
   assert.equal(service.listSessions().length, 1)
 
-  // 重连回放严格受 maxReplayBytes 限制（64 B）
+  // 重连回放严格受 maxReplayBytes 限制（64 B，保留尾部最新字节）
   const replayEvents = []
   const detach2 = service.attachStream({ sessionId: s1.sessionId, replay: true }, evt => replayEvents.push(evt), () => {})
   const replayed = replayEvents.filter(evt => evt.type === 'data').map(evt => evt.data).join('')
-  assert.equal(replayed.length, 0, '超过 64 B 的单块会被裁剪，不撑爆内存')
+  assert.equal(replayed.length, 64, '超过 64 B 的单块应裁剪并保留尾部 64 B')
+  assert.equal(replayed, 'x'.repeat(64))
   detach2()
 
   // 输入与 resize
@@ -194,11 +195,114 @@ try {
   await new Promise(resolve => setTimeout(resolve, 600))
   detach()
   assert.ok(collected.join('').includes('CODEKIT_TERM_OK'), '管道降级模式应能回显命令输出')
-  await fallbackService.closeSession({ sessionId: session.sessionId })
+  await fallbackService.closeSession({ sessionId: fallbackService.listSessions()[0].sessionId })
   assert.equal(fallbackService.listSessions().length, 0)
 } finally {
   await fallbackService.dispose()
-  await fs.rm(fixtureRoot, { recursive: true, force: true }).catch(() => {})
 }
+
+// 4. 回归测试：killProcessTree 必须早于 handle.kill()、并发 createSession 受 maxSessions 约束、管道 EPIPE 不崩宿主
+{
+  const order = []
+  const orderedPty = {
+    spawn() {
+      let onExitCb = () => {}
+      return {
+        pid: 4242,
+        onData() {},
+        onExit(cb) { onExitCb = cb },
+        write() {},
+        resize() {},
+        kill() {
+          order.push('handle.kill')
+          onExitCb({ exitCode: 0 })
+        },
+      }
+    },
+  }
+  const orderedService = createTerminalService(ctx, {
+    nodePty: orderedPty,
+    platform: 'win32',
+    env: { SystemRoot: 'C:\\Windows', ComSpec: 'C:\\Windows\\System32\\cmd.exe' },
+    existsFn: p => /powershell\.exe|cmd\.exe/iu.test(p),
+    maxSessions: 1,
+    execFileImpl(_cmd, args, _opts, cb) {
+      if (args.includes('/PID')) order.push('killProcessTree')
+      cb(null)
+    },
+  })
+  try {
+    const s = await orderedService.createSession({ workspaceId: 'ws-a', shell: 'cmd' })
+    await orderedService.closeSession({ sessionId: s.sessionId })
+    assert.deepEqual(order, ['killProcessTree', 'handle.kill'], 'Windows 下必须先终止进程树再杀父 Shell')
+  } finally {
+    await orderedService.dispose()
+  }
+
+  // 并发 createSession 必须受 pendingCreations 约束
+  let resolveRealpath = null
+  const slowFs = {
+    ...fs,
+    realpath(target) {
+      if (resolveRealpath === null) {
+        return new Promise(resolve => {
+          resolveRealpath = () => resolve(target)
+        })
+      }
+      return fs.realpath(target)
+    },
+  }
+  const raceService = createTerminalService(ctx, {
+    fsImpl: slowFs,
+    nodePty: orderedPty,
+    platform: 'win32',
+    env: { SystemRoot: 'C:\\Windows', ComSpec: 'C:\\Windows\\System32\\cmd.exe' },
+    existsFn: p => /powershell\.exe|cmd\.exe/iu.test(p),
+    maxSessions: 1,
+  })
+  try {
+    const p1 = raceService.createSession({ workspaceId: 'ws-a', shell: 'cmd' })
+    const p2 = raceService.createSession({ workspaceId: 'ws-a', shell: 'cmd' })
+    await assert.rejects(p2, error => error.code === 'too-many-sessions')
+    resolveRealpath?.()
+    const created = await p1
+    await raceService.closeSession({ sessionId: created.sessionId })
+  } finally {
+    await raceService.dispose()
+  }
+
+  // 管道模式 child.stdin 触发 EPIPE 不应让宿主崩溃
+  const { EventEmitter } = await import('node:events')
+  const makeStream = () => {
+    const ee = new EventEmitter()
+    ee.destroyed = false
+    ee.destroy = () => { ee.destroyed = true }
+    ee.write = () => { ee.emit('error', Object.assign(new Error('EPIPE'), { code: 'EPIPE' })) }
+    return ee
+  }
+  const fakeChild = Object.assign(new EventEmitter(), {
+    pid: 5151,
+    stdin: makeStream(),
+    stdout: makeStream(),
+    stderr: makeStream(),
+    kill() { this.emit('close', 0) },
+  })
+  const epipeService = createTerminalService(ctx, {
+    nodePty: false,
+    platform: 'win32',
+    env: { SystemRoot: 'C:\\Windows', ComSpec: 'C:\\Windows\\System32\\cmd.exe' },
+    existsFn: p => /powershell\.exe|cmd\.exe/iu.test(p),
+    spawnImpl: () => fakeChild,
+  })
+  try {
+    const s = await epipeService.createSession({ workspaceId: 'ws-a', shell: 'cmd' })
+    assert.doesNotThrow(() => epipeService.writeInput({ sessionId: s.sessionId, data: 'hi\r\n' }))
+    await epipeService.closeSession({ sessionId: s.sessionId })
+  } finally {
+    await epipeService.dispose()
+  }
+}
+
+await fs.rm(fixtureRoot, { recursive: true, force: true }).catch(() => {})
 
 console.log('host-terminal: 全部断言通过')

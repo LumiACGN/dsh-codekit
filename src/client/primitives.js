@@ -4,6 +4,8 @@
  * 不可用或渲染异常时退回极简中性兜底实现。
  */
 
+import { detectDarkMode } from './utils.js'
+
 const TREE_MENU_ICON_NAMES = {
   newFile: 'IconPlusOutlineRegular',
   newFolder: 'IconFolderOpenOutlineRegular',
@@ -315,7 +317,26 @@ export function createPrimitives(React, rawPrimitives = null) {
       return { left, top }
     }
     const [position, setPosition] = React.useState(() => place(220, estimatedHeight))
-    const [openSubId, setOpenSubId] = React.useState(null)
+    const [openSubState, setOpenSubState] = React.useState(null) // { id, left, top }
+    const openSubId = openSubState?.id ?? null
+    const openSubRef = React.useRef(null)
+    openSubRef.current = openSubId
+    const placeSubmenu = (anchorEl, submenuItems) => {
+      const subW = 188
+      const subH = submenuItems.reduce((sum, entry) => sum + (entry.type === 'separator' ? 9 : 30), 0) + 12
+      const rect = anchorEl?.getBoundingClientRect?.()
+      if (!rect) return { left: Math.max(8, position.left + 216), top: Math.max(8, position.top) }
+      const margin = 8
+      const left = rect.right + subW + margin <= viewportW
+        ? rect.right + 2
+        : Math.max(margin, rect.left - subW - 2)
+      const top = Math.max(margin, Math.min(rect.top - 4, Math.max(margin, viewportH - subH - margin)))
+      return { left, top }
+    }
+    const openSubFor = (id, submenuItems, anchorEl) => {
+      const coords = placeSubmenu(anchorEl, submenuItems)
+      setOpenSubState({ id, ...coords })
+    }
     React.useEffect(() => {
       const menu = menuRef.current
       const rect = menu?.getBoundingClientRect?.()
@@ -331,9 +352,15 @@ export function createPrimitives(React, rawPrimitives = null) {
         onClose?.()
       }
       const onKeyDown = event => {
-        if (event.isComposing === true || event.keyCode === 229) return
+        if (event.defaultPrevented === true || event.isComposing === true || event.keyCode === 229) return
         if (event.key === 'Escape') {
           event.preventDefault()
+          event.stopPropagation?.()
+          event.stopImmediatePropagation?.()
+          if (openSubRef.current !== null) {
+            setOpenSubState(null)
+            return
+          }
           onClose?.()
           return
         }
@@ -351,11 +378,12 @@ export function createPrimitives(React, rawPrimitives = null) {
         else next = index < 0 ? buttons.length - 1 : (index - 1 + buttons.length) % buttons.length
         if (typeof buttons[next].focus === 'function') buttons[next].focus()
       }
+      const escTarget = typeof window !== 'undefined' && typeof window.addEventListener === 'function' ? window : document
       document.addEventListener('pointerdown', onPointerDown, true)
-      document.addEventListener('keydown', onKeyDown, true)
+      escTarget.addEventListener('keydown', onKeyDown, true)
       return () => {
         document.removeEventListener('pointerdown', onPointerDown, true)
-        document.removeEventListener('keydown', onKeyDown, true)
+        escTarget.removeEventListener('keydown', onKeyDown, true)
         const previous = previousFocusRef.current
         if (previous !== null && previous !== undefined && previous.isConnected !== false && typeof previous.focus === 'function') {
           previous.focus({ preventScroll: true })
@@ -378,8 +406,8 @@ export function createPrimitives(React, rawPrimitives = null) {
         return h('div', {
           key: entry.id,
           className: 'dck-menu-sub-wrap',
-          onMouseEnter: () => setOpenSubId(entry.id),
-          onMouseLeave: () => setOpenSubId(cur => (cur === entry.id ? null : cur)),
+          onMouseEnter: event => openSubFor(entry.id, entry.submenu, event.currentTarget),
+          onMouseLeave: () => setOpenSubState(cur => (cur?.id === entry.id ? null : cur)),
         },
         h('button', {
           type: 'button',
@@ -390,15 +418,16 @@ export function createPrimitives(React, rawPrimitives = null) {
           disabled: entry.disabled === true,
           onClick: event => {
             event.stopPropagation()
-            setOpenSubId(cur => (cur === entry.id ? null : entry.id))
+            if (subOpen) setOpenSubState(null)
+            else openSubFor(entry.id, entry.submenu, event.currentTarget?.parentElement ?? event.currentTarget)
           },
           onKeyDown: event => {
             if (event.key === 'ArrowRight') {
               event.preventDefault()
-              setOpenSubId(entry.id)
+              openSubFor(entry.id, entry.submenu, event.currentTarget?.parentElement ?? event.currentTarget)
             } else if (event.key === 'ArrowLeft') {
               event.preventDefault()
-              setOpenSubId(null)
+              setOpenSubState(null)
             }
           },
         },
@@ -410,6 +439,7 @@ export function createPrimitives(React, rawPrimitives = null) {
           ? h('div', {
             className: 'dck-menu-surface dck-menu-sub',
             role: 'menu',
+            style: { left: `${openSubState.left}px`, top: `${openSubState.top}px` },
             onPointerDown: event => event.stopPropagation(),
           },
           entry.submenu.map(sub => {
@@ -495,9 +525,11 @@ export function createPrimitives(React, rawPrimitives = null) {
     React.useEffect(() => {
       if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return undefined
       const onKeyDown = event => {
-        if (event.isComposing === true || event.keyCode === 229) return
+        if (event.defaultPrevented === true || event.isComposing === true || event.keyCode === 229) return
         if (event.key === 'Escape') {
           event.preventDefault()
+          event.stopPropagation?.()
+          event.stopImmediatePropagation?.()
           if (!busy) onClose?.()
           return
         }
@@ -522,8 +554,9 @@ export function createPrimitives(React, rawPrimitives = null) {
           focusables[0].focus({ preventScroll: true })
         }
       }
-      document.addEventListener('keydown', onKeyDown, true)
-      return () => document.removeEventListener('keydown', onKeyDown, true)
+      const escTarget = typeof window !== 'undefined' && typeof window.addEventListener === 'function' ? window : document
+      escTarget.addEventListener('keydown', onKeyDown, true)
+      return () => escTarget.removeEventListener('keydown', onKeyDown, true)
     }, [busy, onClose])
     return h('div', {
       className: 'dck-mask',
@@ -572,6 +605,7 @@ export function createPrimitives(React, rawPrimitives = null) {
       closeLabel,
     }, children)
     if (PRIMITIVES !== null && typeof PRIMITIVES.Modal === 'function') {
+      const scopeClass = `dck-dialog-scope${detectDarkMode() ? ' dck-dark' : ''}`
       return h(SafeBoundary, { fallback },
         h(PRIMITIVES.Modal, {
           open: true,
@@ -580,8 +614,8 @@ export function createPrimitives(React, rawPrimitives = null) {
           closeLabel,
           description,
           tone,
-          footer: h('div', { className: 'dck-dialog-scope' }, footer),
-        }, h('div', { className: 'dck-dialog-scope' }, children)))
+          footer: h('div', { className: scopeClass }, footer),
+        }, h('div', { className: scopeClass }, children)))
     }
     return fallback
   }

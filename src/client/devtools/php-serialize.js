@@ -23,7 +23,7 @@ function normalizeDirtyPhpInput(raw) {
     }
   }
   if (/^(?:a:\d+:\{|O:\d+:\\"|s:\d+:\\"|C:\d+:\\")/u.test(text) && text.includes('\\"')) {
-    text = text.replace(/\\"/gu, '"').replace(/\\\\/gu, '\\')
+    text = text.replace(/\\([\\"])/gu, '$1')
     warnings.push('已自动还原日志转义引号')
   }
   return { text, warnings }
@@ -118,12 +118,10 @@ function assignSafe(target, key, value) {
  * @param {string} input PHP 序列化字符串。
  * @returns {{ value: any, warnings: string[], byteLength: number }} 结果。
  */
-export function unserializePhp(input) {
-  assertInputSize(input)
-  const { text, warnings } = normalizeDirtyPhpInput(input)
+function parsePhpCore(text, initialWarnings = []) {
   if (text.length === 0) throw makePhpError('输入为空', 0)
   const bytes = encoder.encode(text)
-  const state = { pos: 0, refs: [], warnings }
+  const state = { pos: 0, refs: [], warnings: [...initialWarnings] }
 
   function parseValue(depth) {
     if (depth > PHP_MAX_DEPTH) {
@@ -251,9 +249,33 @@ export function unserializePhp(input) {
   const value = parseValue(0)
   if (state.pos < bytes.length) {
     const rest = decoder.decode(bytes.subarray(state.pos)).trim()
-    if (rest.length > 0) warnings.push(`解析完成后存在尾随内容（字节偏移 ${state.pos}）`)
+    if (rest.length > 0) state.warnings.push(`解析完成后存在尾随内容（字节偏移 ${state.pos}）`)
   }
-  return { value, warnings, byteLength: bytes.byteLength }
+  return { value, warnings: state.warnings, byteLength: bytes.byteLength }
+}
+
+/**
+ * 将 PHP 序列化字符串反序列化为 JS 值。
+ * 优先直接解析原始输入，避免误清洗内含 `\"`（如 JSON 字符串）的合法序列化串；
+ * 仅当原始解析失败且存在日志转义/包裹引号特征时才尝试兜底清洗重试。
+ * @param {string} input PHP 序列化字符串。
+ * @returns {{ value: any, warnings: string[], byteLength: number }} 结果。
+ */
+export function unserializePhp(input) {
+  assertInputSize(input)
+  const trimmed = input.trim()
+  if (trimmed.length === 0) throw makePhpError('输入为空', 0)
+  try {
+    return parsePhpCore(trimmed)
+  } catch (rawError) {
+    const normalized = normalizeDirtyPhpInput(input)
+    if (normalized.warnings.length === 0 || normalized.text === trimmed) throw rawError
+    try {
+      return parsePhpCore(normalized.text, normalized.warnings)
+    } catch {
+      throw rawError
+    }
+  }
 }
 
 function escapePhpSingleQuote(str) {

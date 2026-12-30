@@ -106,8 +106,8 @@ export function createTerminalInstance(container, options = {}) {
     if (event.type !== 'keydown') return true
     const key = String(event.key ?? '').toLowerCase()
     const mod = event.ctrlKey === true || event.metaKey === true
-    // 让 Ctrl+` 冒泡给主面板做折叠/展开
-    if (mod && !event.altKey && !event.shiftKey && key === '`') {
+    // 让 Ctrl+` 冒泡给主面板做折叠/展开（同时判断 event.code 兼容非美式/IME 键盘布局）
+    if (mod && !event.altKey && !event.shiftKey && (event.code === 'Backquote' || key === '`')) {
       return false
     }
     // 智能 Ctrl+C：有选区则复制并清除选区；无选区则发送中断信号
@@ -116,6 +116,7 @@ export function createTerminalInstance(container, options = {}) {
         const selected = term.getSelection()
         if (selected && typeof options.onCopy === 'function') options.onCopy(selected)
         term.clearSelection()
+        event.preventDefault()
         return false
       }
       return true
@@ -133,9 +134,15 @@ export function createTerminalInstance(container, options = {}) {
 
   term.open(container)
 
+  let lastCols = 0
+  let lastRows = 0
   const notifyResize = () => {
+    if (container.clientWidth <= 0 || container.clientHeight <= 0) return
     try {
       fitAddon.fit()
+      if (term.cols === lastCols && term.rows === lastRows) return
+      lastCols = term.cols
+      lastRows = term.rows
       if (typeof options.onResize === 'function') {
         options.onResize({ cols: term.cols, rows: term.rows })
       }

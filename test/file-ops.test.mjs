@@ -502,4 +502,50 @@ const api = createApiHandler({
   )
 }
 
+// Windows 安全回归：危险扩展名禁止 system 打开、reveal 使用 /select,"..." + windowsVerbatimArguments、CON .txt 拒绝
+{
+  assert.throws(
+    () => validateEntrySegment('CON .txt'),
+    error => error.code === 'invalid-name',
+  )
+  assert.throws(
+    () => validateEntrySegment('CONIN$'),
+    error => error.code === 'invalid-name',
+  )
+
+  const spawnCalls = []
+  const { EventEmitter } = await import('node:events')
+  const fakeSpawn = (cmd, args, opts) => {
+    spawnCalls.push({ cmd, args, opts })
+    const child = new EventEmitter()
+    child.stderr = Object.assign(new EventEmitter(), { destroy() {} })
+    child.unref = () => {}
+    process.nextTick(() => child.emit('close', 0))
+    return child
+  }
+  const winOps = createFileOpsService(ctx, {
+    indexService,
+    platform: 'win32',
+    env: { SystemRoot: 'C:\\Windows' },
+    desktopService: null,
+    electronShell: null,
+    spawnImpl: fakeSpawn,
+  })
+  await winOps.reveal({ workspaceId: 'ws-a', relativePath: 'src/index.js' })
+  const revealCall = spawnCalls.at(-1)
+  assert.equal(revealCall.opts.windowsVerbatimArguments, true, 'Windows reveal 文件必须启用 windowsVerbatimArguments')
+  assert.match(revealCall.args[0], /^\/select,".+"$/u, 'Windows reveal 文件必须使用 /select,"..."')
+
+  const batPath = path.join(workspacePath, 'danger.bat')
+  await fs.writeFile(batPath, '@echo off\n', 'utf8')
+  await assert.rejects(
+    winOps.openExternal({ workspaceId: 'ws-a', relativePath: 'danger.bat', preference: 'system' }),
+    error => error.code === 'unsafe-system-open',
+  )
+  await assert.rejects(
+    winOps.openExternal({ workspaceId: 'ws-a', relativePath: 'src/index.js', preference: 'system' }),
+    error => error.code === 'unsafe-system-open',
+  )
+}
+
 console.log('file-ops: 全部断言通过')

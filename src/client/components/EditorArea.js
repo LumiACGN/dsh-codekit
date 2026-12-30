@@ -384,7 +384,7 @@ export function createEditorComponents(React, { Icons, FileIcon }) {
           toLine: capsule.toLine,
         })
       },
-    }, Icons.addToChat(13), h('span', null, t('selectionAddToChat'))),
+    }, Icons.addToChat(13), h('span', null, t('selectionAddToChat', { shortcut: shortcutLabel('L') }))),
     sniff !== null
       ? h('span', { className: 'dck-capsule-sep', 'aria-hidden': true })
       : null,

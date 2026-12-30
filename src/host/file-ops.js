@@ -10,6 +10,7 @@
  */
 
 import { spawn } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
 import { constants } from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
@@ -20,6 +21,7 @@ import {
   isInsideRoot,
   mapFileSystemError,
   resolveWorkspaceTarget,
+  windowsSystemBinary,
 } from './fs-utils.js'
 import { requireScopedWorkspace } from './workspaces.js'
 
@@ -27,9 +29,14 @@ export { isInsideRoot }
 
 const INVALID_SEGMENT_CHARS = /[<>:"/\\|?*\u0000-\u001f]/u
 const RESERVED_WINDOWS_NAMES = new Set([
-  'CON', 'PRN', 'AUX', 'NUL',
+  'CON', 'PRN', 'AUX', 'NUL', 'CONIN$', 'CONOUT$',
   'COM1', 'COM2', 'COM3', 'COM4', 'COM5', 'COM6', 'COM7', 'COM8', 'COM9',
   'LPT1', 'LPT2', 'LPT3', 'LPT4', 'LPT5', 'LPT6', 'LPT7', 'LPT8', 'LPT9',
+])
+const UNSAFE_WINDOWS_SYSTEM_OPEN_EXTS = new Set([
+  '.exe', '.bat', '.cmd', '.com', '.msi', '.msp', '.vbs', '.vbe', '.js', '.jse',
+  '.wsf', '.wsh', '.hta', '.scr', '.pif', '.lnk', '.ps1', '.psm1', '.psd1',
+  '.reg', '.msc', '.cpl', '.jar', '.appref-ms',
 ])
 const MAX_SEGMENT_LENGTH = 255
 const MAX_RELATIVE_PATH_LENGTH = 4096
@@ -87,7 +94,7 @@ export function validateEntrySegment(input) {
     throw new CodekitError('名称包含非法字符（< > : " / \\ | ? * 或控制字符）', 'invalid-name', 400)
   }
   if (/[ .]$/u.test(input)) throw new CodekitError('名称不能以空格或点结尾', 'invalid-name', 400)
-  const stem = input.split('.')[0].toUpperCase()
+  const stem = input.split('.')[0].trimEnd().toUpperCase()
   if (RESERVED_WINDOWS_NAMES.has(stem)) {
     throw new CodekitError(`名称 ${input} 是系统保留名称`, 'invalid-name', 400)
   }
@@ -193,9 +200,12 @@ function editorCandidates(info, env, platform) {
 
 async function findOnPath(launcher, env, platform, fsImpl) {
   const pathValue = env.PATH ?? env.Path ?? ''
-  const entries = String(pathValue).split(path.delimiter).filter(entry => entry !== '')
+  const entries = String(pathValue).split(path.delimiter)
   const suffixes = platform === 'win32' ? ['.exe', '.cmd', ''] : ['']
-  for (const directory of entries) {
+  for (let raw of entries) {
+    let directory = raw.trim()
+    if (directory.length >= 2 && directory.startsWith('"') && directory.endsWith('"')) directory = directory.slice(1, -1).trim()
+    if (directory === '' || directory === '.' || !path.isAbsolute(directory)) continue
     for (const suffix of suffixes) {
       const candidate = path.join(directory, `${launcher}${suffix}`)
       if (await isExecutableFile(candidate, fsImpl)) return candidate
@@ -278,6 +288,9 @@ export async function validateEditorExecutable(input, options = {}) {
   const realStats = await fsImpl.stat(real).catch(() => null)
   if (realStats === null || !realStats.isFile()) {
     throw new CodekitError('外部编辑器的真实目标不可用', 'editor-invalid', 400)
+  }
+  if (platform === 'win32' && path.extname(real).toLowerCase() !== '.exe') {
+    throw new CodekitError('Windows 外部编辑器的真实目标必须是 .exe 可执行文件', 'editor-invalid', 400)
   }
   return real
 }
@@ -385,6 +398,7 @@ export function createFileOpsService(ctx, options = {}) {
       try {
         child = spawnImpl(command, args, {
           windowsHide: launchOptions.hide !== false,
+          windowsVerbatimArguments: launchOptions.windowsVerbatimArguments === true,
           detached: true,
           stdio: ['ignore', 'ignore', 'pipe'],
           env: guestEnvironment(env),
@@ -551,7 +565,7 @@ export function createFileOpsService(ctx, options = {}) {
         && existing.dev === sourceStats.dev
         && existing.ino === sourceStats.ino
       if (!isCaseOnlyRename) throw new CodekitError('已存在同名文件或文件夹', 'already-exists', 409)
-      const temporary = path.join(directory, `.dsh-codekit-rename-${process.pid}-${Date.now()}`)
+      const temporary = path.join(directory, `.dsh-codekit-rename-${process.pid}-${Date.now()}-${randomBytes(6).toString('hex')}`)
       try {
         await fsImpl.rename(source.real, temporary)
         await fsImpl.rename(temporary, target)
@@ -662,6 +676,13 @@ export function createFileOpsService(ctx, options = {}) {
   }
 
   async function openWithSystem(absolutePath) {
+    if (platform === 'win32' && UNSAFE_WINDOWS_SYSTEM_OPEN_EXTS.has(path.extname(absolutePath).toLowerCase())) {
+      throw new CodekitError(
+        '出于安全原因，禁止使用系统默认程序直接打开可执行文件或脚本，请改选预设文本编辑器',
+        'unsafe-system-open',
+        400,
+      )
+    }
     const desktop = desktopService()
     if (desktop !== null && desktopServiceAvailable()) {
       try {
@@ -678,7 +699,8 @@ export function createFileOpsService(ctx, options = {}) {
     }
     if (platform === 'win32') {
       const normalized = assertSafeExplorerPath(absolutePath)
-      const started = await launch('explorer.exe', [explorerTarget(normalized)], { hide: false, ignoreExitCode: true })
+      const explorerExe = windowsSystemBinary('explorer.exe', env)
+      const started = await launch(explorerExe, [explorerTarget(normalized)], { hide: false, ignoreExitCode: true })
       if (started.ok) return { ok: true, via: 'explorer' }
       return { ok: false, reason: started.reason ?? '未知原因' }
     }
@@ -711,7 +733,8 @@ export function createFileOpsService(ctx, options = {}) {
       }
       if (platform === 'win32') {
         const normalized = assertSafeExplorerPath(target.absolute)
-        const started = await launch('explorer.exe', [explorerTarget(normalized)], { hide: false, ignoreExitCode: true })
+        const explorerExe = windowsSystemBinary('explorer.exe', env)
+        const started = await launch(explorerExe, [explorerTarget(normalized)], { hide: false, ignoreExitCode: true })
         if (started.ok) return { ok: true, via: 'explorer', absolutePath: target.absolute, kind: target.kind }
         throw new CodekitError(`无法打开文件资源管理器：${started.reason ?? '未知原因'}`, 'reveal-failed', 502)
       }
@@ -730,7 +753,12 @@ export function createFileOpsService(ctx, options = {}) {
     }
     if (platform === 'win32') {
       const normalized = assertSafeExplorerPath(target.absolute)
-      const started = await launch('explorer.exe', ['/select,', explorerTarget(normalized)], { hide: false, ignoreExitCode: true })
+      const explorerExe = windowsSystemBinary('explorer.exe', env)
+      const started = await launch(explorerExe, [`/select,"${normalized}"`], {
+        hide: false,
+        ignoreExitCode: true,
+        windowsVerbatimArguments: true,
+      })
       if (started.ok) return { ok: true, via: 'explorer', absolutePath: target.absolute, kind: target.kind }
       throw new CodekitError(`无法在文件管理器中定位：${started.reason ?? '未知原因'}`, 'reveal-failed', 502)
     }

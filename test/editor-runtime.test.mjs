@@ -470,6 +470,9 @@ function createFakeViews() {
   blameManager.handleUpdate('edit-1', { state: editView.state, selectionSet: true, docChanged: false })
   assert.equal(cursorEvents.at(-1).line, 2)
   assert.equal(blameManager.setBlameDecoration('edit-1', null), true)
+  // 空选区且 wholeDocument: false 时必须拒绝静默替换整篇文档
+  assert.equal(blameManager.replaceSelectionText('edit-1', 'REPLACED', { wholeDocument: false }), false)
+  assert.equal(blameManager.getText('edit-1'), 'a\nb\nc\n')
   blameManager.dispose()
 
   manager.mount('t2', 'host-5')

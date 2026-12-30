@@ -35,7 +35,7 @@ import {
 
 const DEVTOOLS_STYLES = `
 .dck-dt-mask{padding:16px}
-.dck-dt-modal{width:min(860px,calc(100vw - 32px));max-height:min(680px,calc(100vh - 32px));display:flex;flex-direction:column;border:1px solid var(--dck-border-strong);border-radius:12px;background:var(--dck-elevated);color:var(--dck-text);box-shadow:var(--dck-shadow-float);overflow:hidden;min-width:0}
+.dck-dt-modal{width:min(860px,calc(100% - 24px));max-height:min(680px,calc(100% - 24px));display:flex;flex-direction:column;border:1px solid var(--dck-border-strong);border-radius:12px;background:var(--dck-elevated);color:var(--dck-text);box-shadow:var(--dck-shadow-float);overflow:hidden;min-width:0}
 .dck-dt-head{flex:none;display:flex;align-items:center;gap:8px;height:38px;padding:0 10px 0 12px;border-bottom:1px solid var(--dck-border);background:var(--dck-bg);cursor:move;user-select:none;min-width:0}
 .dck-dt-title{flex:none;display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:600;color:var(--dck-text)}
 .dck-dt-tabs{flex:1;min-width:0;display:flex;align-items:center;gap:2px;overflow-x:auto;scrollbar-width:none}
@@ -55,11 +55,11 @@ const DEVTOOLS_STYLES = `
 .dck-dt-hint{flex:none;padding:4px 12px;border-bottom:1px solid var(--dck-border);background:var(--dck-accent-soft);color:var(--dck-accent);font-size:11px}
 .dck-dt-error{flex:none;padding:6px 12px;border-bottom:1px solid var(--dck-border);background:rgba(207,34,46,.08);color:var(--dck-danger);font-size:11.5px;white-space:pre-wrap;word-break:break-word}
 .dck-dt-warn{flex:none;padding:5px 12px;border-bottom:1px solid var(--dck-border);background:var(--dck-surface-2);color:var(--dck-warn);font-size:11px}
-.dck-dt-split{flex:1;min-height:260px;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);overflow:hidden}
-@media (max-width:640px){.dck-dt-split{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(140px,1fr) minmax(140px,1fr)}}
+.dck-dt-split{flex:1;min-height:220px;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);overflow:hidden}
+@container (max-width:640px){.dck-dt-split{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(130px,1fr) minmax(130px,1fr)}}
 .dck-dt-pane{display:flex;flex-direction:column;min-width:0;min-height:0;overflow:hidden}
 .dck-dt-pane+.dck-dt-pane{border-left:1px solid var(--dck-border)}
-@media (max-width:640px){.dck-dt-pane+.dck-dt-pane{border-left:0;border-top:1px solid var(--dck-border)}}
+@container (max-width:640px){.dck-dt-pane+.dck-dt-pane{border-left:0;border-top:1px solid var(--dck-border)}}
 .dck-dt-pane-head{flex:none;display:flex;align-items:center;justify-content:space-between;gap:8px;height:26px;padding:0 10px;border-bottom:1px solid var(--dck-border);background:var(--dck-bg);font-size:11px;color:var(--dck-dim);font-weight:500}
 .dck-dt-out-actions{display:inline-flex;align-items:center;gap:10px}
 .dck-dt-send{color:var(--dck-accent);font-weight:500}
@@ -239,7 +239,8 @@ export function createDevtoolsModal(React, { Icons }) {
     React.useEffect(() => {
       if (!open || typeof window === 'undefined' || typeof window.addEventListener !== 'function') return undefined
       const onKeyDown = event => {
-        if (event.key === 'Escape' && !event.isComposing) {
+        if (event.defaultPrevented === true || event.isComposing === true || event.keyCode === 229) return
+        if (event.key === 'Escape') {
           event.preventDefault()
           event.stopPropagation()
           handleClose()

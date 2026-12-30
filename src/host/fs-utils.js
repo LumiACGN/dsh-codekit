@@ -5,6 +5,7 @@
  * 完整读写循环与 glob 规则转义，避免在 tree / file-ops / search / path-index 中重复实现。
  */
 
+import fsSync from 'node:fs'
 import path from 'node:path'
 
 /** 已知的二进制扩展名：在读取或替换前先做快速拒绝。 */
@@ -59,11 +60,66 @@ export function mapFileSystemError(error, permissionMessage = '没有权限执�
  * @returns {boolean} 是否在根内。
  */
 export function isInsideRoot(root, target, platform = process.platform) {
+  const pathMod = platform === 'win32' ? path.win32 : path.posix
   const caseInsensitive = platform === 'win32'
   const from = caseInsensitive ? root.toLowerCase() : root
   const to = caseInsensitive ? target.toLowerCase() : target
-  const rel = path.relative(from, to)
-  return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel))
+  const rel = pathMod.relative(from, to)
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${pathMod.sep}`) && !pathMod.isAbsolute(rel))
+}
+
+/**
+ * 解析 Windows 系统目录内的绝对可执行路径，防止 uv_spawn 从不受信任的 cwd 劫持裸命令名。
+ * @param {string} relativePath 相对于 SystemRoot 的路径（如 `'System32\\taskkill.exe'`）。
+ * @param {Record<string, string | undefined>} [env] 环境变量。
+ * @returns {string} 绝对路径。
+ */
+export function windowsSystemBinary(relativePath, env = process.env) {
+  const sysRoot = env?.SystemRoot || env?.WINDIR || 'C:\\Windows'
+  return path.win32.join(sysRoot, relativePath)
+}
+
+/**
+ * 仅在绝对 PATH 条目中解析可执行文件的绝对路径（绝不搜索 `.` 或相对目录），
+ * 防范 Windows 下 `uv_spawn` 对裸命令名优先从 `options.cwd` 启动恶意二进制。
+ * @param {string} binaryName 可执行名（如 `'git'`、`'rg'`、`'fd'`）。
+ * @param {{ env?: Record<string, string | undefined>, platform?: string, existsFn?: (p: string) => boolean }} [options] 选项。
+ * @returns {string | null} 绝对路径；未找到返回 null。
+ */
+export function resolveCommandOnPath(binaryName, options = {}) {
+  const platform = options.platform ?? process.platform
+  const env = options.env ?? process.env
+  const pathMod = platform === 'win32' ? path.win32 : path.posix
+  const delimiter = platform === 'win32' ? ';' : ':'
+  const rawPath = env?.PATH ?? env?.Path ?? ''
+  const entries = String(rawPath).split(delimiter)
+  const hasExt = pathMod.extname(binaryName) !== ''
+  const suffixes = platform === 'win32' && !hasExt ? ['.exe', '.cmd', ''] : ['']
+  const checkFile = typeof options.existsFn === 'function'
+    ? candidate => {
+      try {
+        return Boolean(options.existsFn(candidate))
+      } catch {
+        return false
+      }
+    }
+    : candidate => {
+      try {
+        return fsSync.statSync(candidate).isFile()
+      } catch {
+        return false
+      }
+    }
+  for (let raw of entries) {
+    let dir = raw.trim()
+    if (dir.length >= 2 && dir.startsWith('"') && dir.endsWith('"')) dir = dir.slice(1, -1).trim()
+    if (dir === '' || dir === '.' || !pathMod.isAbsolute(dir)) continue
+    for (const suffix of suffixes) {
+      const candidate = pathMod.join(dir, `${binaryName}${suffix}`)
+      if (checkFile(candidate)) return candidate
+    }
+  }
+  return null
 }
 
 /**

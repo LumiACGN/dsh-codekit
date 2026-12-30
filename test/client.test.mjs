@@ -200,6 +200,10 @@ function makeFakeEditorRuntime() {
       let locale = typeof options.getLocale === 'function' ? options.getLocale() : 'en'
       const workspace = {
         openCalls,
+        simulateEvict(id, cursor = { line: 1, column: 1 }) {
+          tabs.delete(id)
+          options.onTabEvicted?.(id, cursor)
+        },
         async openTab({ id, path: filePath, doc, large, readOnly = false }) {
           openCalls.push({ id, path: filePath, doc, large, readOnly: Boolean(readOnly) })
           if (tabs.has(id)) return tabs.get(id).info
@@ -1899,12 +1903,13 @@ pathIndexCachedFiles = [fakeIndexEntry('cached/reopen.ts')]
 await controller.loadPathIndex()
 assert.equal(stateOf().pathIndex.building, true)
 controller.releasePathIndex()
-assert.equal(stateOf().pathIndex.files.length, 1, '构建中关闭只挂起释放，不立即清空')
+assert.equal(stateOf().pathIndex.files.length, 0, '关闭面板应立即中止轮询并清空客户端索引数组')
+assert.equal(stateOf().pathIndex.status, 'idle')
 const reopenedDuringBuild = await controller.loadPathIndex()
 assert.equal(reopenedDuringBuild.building, false)
-assert.equal(stateOf().pathIndex.files.length, 1, '构建中关闭后立即重开应取消挂起释放并保留新快照')
+assert.equal(stateOf().pathIndex.files.length, 1, '关闭后立即重开应重新载入新快照')
 await new Promise(resolve => setTimeout(resolve, 680))
-assert.equal(stateOf().pathIndex.files.length, 1, '重开后的面板不应被先前挂起的释放清空')
+assert.equal(stateOf().pathIndex.files.length, 1, '重开后的面板不应被旧轮询清空')
 pathIndexData = savedIndexData
 await controller.refreshPathIndex()
 assert.equal(stateOf().pathIndex.files.length, 4)
@@ -1915,8 +1920,10 @@ pathIndexCachedFiles = [fakeIndexEntry('cached/poll.ts')]
 await controller.loadPathIndex()
 assert.equal(stateOf().pathIndex.building, true)
 controller.releasePathIndex()
+assert.equal(stateOf().pathIndex.files.length, 0, '构建中关闭应立即释放客户端索引数组')
+assert.equal(stateOf().pathIndex.status, 'idle')
 await new Promise(resolve => setTimeout(resolve, 680))
-assert.equal(stateOf().pathIndex.files.length, 0, '构建中关闭后若未及时重开，内部轮询完成时仍应释放客户端数组')
+assert.equal(stateOf().pathIndex.files.length, 0, '已中止的旧轮询不应回填客户端索引数组')
 assert.equal(stateOf().pathIndex.status, 'idle')
 pathIndexData = savedIndexData
 
@@ -2529,7 +2536,7 @@ assert.ok(toggleOpts.every(item => item.props['aria-pressed'] === false))
   assert.equal(typeof query.props.onKeyDown, 'function')
   assert.equal(pane.byClass('dck-search-toggle')[0].props['aria-expanded'], false)
   assert.equal(pane.byClass('dck-search-opt-filter')[0].props['aria-expanded'], false)
-  assert.ok(paneText.includes('输入搜索词开始跨工作区搜索。Ctrl+Shift+F 聚焦搜索，Ctrl+Shift+H 展开替换。'))
+  assert.ok(paneText.includes('输入搜索词开始在当前工作区搜索。Ctrl+Shift+F 聚焦搜索，Ctrl+Shift+H 展开替换。'))
   assert.equal(pane.input('替换'), undefined, '替换框默认折叠')
   assert.equal(pane.input('包含的文件'), undefined, '过滤区默认折叠')
   assert.equal(pane.byClass('dck-search-match-row').length, 0)
@@ -3880,7 +3887,7 @@ const discardFocusMock = {
   },
 }
 fakeDocument.activeElement = previousFocusMock
-const modalKeyListenersBefore = (docKeyListeners.get('keydown:true') ?? []).length
+const modalKeyListenersBefore = (keyListeners.get('keydown:true') ?? []).length
 hookState = { hooks: [] }
 hookCursor = 0
 pendingEffects = []
@@ -3927,7 +3934,7 @@ for (const { index, effect } of pendingEffects) {
 }
 assert.deepEqual(focusTrapLog, ['cancel'], '确认框挂载后应把初始焦点放在取消按钮')
 assert.equal(fakeDocument.activeElement, cancelFocusMock)
-const modalKeydownHandlers = (docKeyListeners.get('keydown:true') ?? []).slice(modalKeyListenersBefore)
+const modalKeydownHandlers = (keyListeners.get('keydown:true') ?? []).slice(modalKeyListenersBefore)
 assert.equal(modalKeydownHandlers.length, 1, '确认框应注册一个键盘处理函数')
 const sendModalKey = (key, shiftKey = false) => {
   let modalPrevented = false
@@ -3953,7 +3960,7 @@ for (const hook of hookState.hooks) {
 }
 assert.equal(focusTrapLog.at(-1), 'previous', '取消确认后应把焦点还给触发元素')
 assert.equal(fakeDocument.activeElement, previousFocusMock)
-assert.equal((docKeyListeners.get('keydown:true') ?? []).length, modalKeyListenersBefore, '确认框卸载应移除键盘监听')
+assert.equal((keyListeners.get('keydown:true') ?? []).length, modalKeyListenersBefore, '确认框卸载应移除键盘监听')
 
 // ------------------------------------------------------------ 搜索快捷键、聚焦与替换确认框
 
@@ -4139,7 +4146,7 @@ const replaceConfirmFocusMock = {
   },
 }
 fakeDocument.activeElement = replaceDialogPreviousFocus
-const replaceDialogKeyListenersBefore = (docKeyListeners.get('keydown:true') ?? []).length
+const replaceDialogKeyListenersBefore = (keyListeners.get('keydown:true') ?? []).length
 hookState = { hooks: [] }
 hookCursor = 0
 pendingEffects = []
@@ -4171,11 +4178,11 @@ for (const { index, effect } of pendingEffects) {
 }
 assert.deepEqual(replaceDialogFocusLog, ['cancel'], '全部替换确认框应把初始焦点放在取消按钮')
 assert.equal(fakeDocument.activeElement, replaceCancelFocusMock)
-const replaceDialogKeydownHandlers = (docKeyListeners.get('keydown:true') ?? []).slice(replaceDialogKeyListenersBefore)
+const replaceDialogKeydownHandlers = (keyListeners.get('keydown:true') ?? []).slice(replaceDialogKeyListenersBefore)
 assert.equal(replaceDialogKeydownHandlers.length, 1)
 const sendReplaceDialogKey = (key, shiftKey = false) => {
   let dialogPrevented = false
-  ;(docKeyListeners.get('keydown:true') ?? []).at(-1)({ key, shiftKey, preventDefault() { dialogPrevented = true } })
+  ;(keyListeners.get('keydown:true') ?? []).at(-1)({ key, shiftKey, preventDefault() { dialogPrevented = true } })
   return dialogPrevented
 }
 assert.equal(sendReplaceDialogKey('Tab'), false, '模态内部非边界 Tab 交给浏览器自然流转')
@@ -4242,7 +4249,7 @@ assert.equal(findComponent(searchMainRender.tree, 'ReplaceConfirmDialog'), null,
 for (const hook of replaceDialogState.hooks) {
   if (typeof hook.cleanup === 'function') hook.cleanup()
 }
-assert.equal((docKeyListeners.get('keydown:true') ?? []).length, replaceDialogKeyListenersBefore, '确认框卸载后应移除其键盘监听')
+assert.equal((keyListeners.get('keydown:true') ?? []).length, replaceDialogKeyListenersBefore, '确认框卸载后应移除其键盘监听')
 
 // ------------------------------------------------------------ 本轮修复专项回归
 
@@ -4976,6 +4983,100 @@ assert.equal(fakeTerminalCloses.includes('term-1'), true, 'dispose() 必须关�
   assert.equal(termDarkInst.dark, true, '切换至暗色应同步更新已挂载终端')
   controller.unregisterTerminalInstance('term-theme-test')
   controller.setDarkMode(false)
+}
+
+// ---------------------------------------------------------------- P0/P1/P2 审查整改回归测试
+{
+  // 1 & 6. CodekitPanel 源码级守卫：DevtoolsModal 使用 useMemo 缓存组件引用；激活中的「文件」分段按钮不折叠侧栏
+  const panelSource = fs.readFileSync(path.join(packageRoot, 'src', 'client', 'components', 'CodekitPanel.js'), 'utf8')
+  assert.match(panelSource, /const DevtoolsModalComp = React\.useMemo\(/u, 'DevtoolsModal 必须通过 useMemo 稳定组件类型')
+  assert.match(panelSource, /if \(!isExplorer\) controller\.selectView\('explorer'\)/u, '重复点击激活态文件分段按钮不得折叠侧栏')
+
+  // 2/3/4/5. 隔离控制器端到端验证：evicted 干净标签重载、CRLF 草稿保留 + 重复 sleepNow 不覆盖 LRU、rename 保留 history 独立 ID、关闭 history 不删文件脏草稿
+  const regRt = panelModule.createPanelRuntime({
+    React: fakeReact,
+    primitives: null,
+    requireAsync: fakeRequire2.async,
+    locale: fakeCtx.locale,
+    notify: null,
+  })
+  const regCtrl = regRt.controller
+  const regSt = regCtrl.getState
+
+  activeSessionWorkspaceId = 'ws-a'
+  regCtrl.syncContext({ visible: true, chatId: 'chat-reg', workspacePath: 'D:/work/alpha' })
+  await settle()
+  await settle()
+
+  const targetNode = { kind: 'file', workspaceId: 'ws-a', path: 'src/index.js', name: 'index.js' }
+  const targetId = fileKey('ws-a', 'src/index.js')
+  const secondNode = { kind: 'file', workspaceId: 'ws-a', path: 'README.md', name: 'README.md' }
+  const secondId = fileKey('ws-a', 'README.md')
+  await regCtrl.openFile(secondNode)
+  await regCtrl.openFile(targetNode)
+  const regMgr = regCtrl.getEditorManager()
+  assert.ok(regMgr, '打开文件后应存在活跃编辑器')
+
+  // 3. CRLF 草稿在休眠/切走后无损保留，且重复 sleepNow 不覆盖已有快照
+  const origGetText = regMgr.getText.bind(regMgr)
+  regMgr.getText = id => (id === targetId ? 'line1\r\nline2\r\n' : origGetText(id))
+  regMgr.type(targetId, 'line1\nline2\n')
+  assert.equal(regSt().files[targetId].dirty, true)
+  regCtrl.syncContext({ visible: false, chatId: 'chat-reg', workspacePath: 'D:/work/alpha' })
+  regCtrl.sleepNow()
+  assert.equal(regSt().sleeping, true)
+  assert.equal(regCtrl.getEditorManager(), null)
+  // 再次调用 sleepNow 必须直接跳过，不清空先前快照或脏草稿
+  regCtrl.sleepNow()
+  regCtrl.syncContext({ visible: true, chatId: 'chat-reg', workspacePath: 'D:/work/alpha' })
+  await settle()
+  await settle()
+  await settle()
+  assert.equal(regSt().tabs.some(tab => tab.id === targetId), true, '重复 sleepNow 后唤醒仍应保留标签快照')
+  assert.equal(regSt().files[targetId].dirty, true, '唤醒后脏标记应保留')
+  // 唤醒后重新打开 targetId 校验 CRLF 草稿恢复
+  assert.equal(regSt().tabs.some(tab => tab.id === secondId), true, '唤醒后应保留非激活标签快照')
+  await regCtrl.openFile(targetNode)
+  assert.equal(regCtrl.getEditorManager().getText(targetId), 'line1\r\nline2\r\n', '休眠/唤醒应通过 getText 保留 CRLF 换行')
+
+  // 2. 通过模拟 LRU 驱逐触发真实 onTabEvicted 回调将干净标签标为 evicted: true，再调用 openFile 必须重载
+  await regCtrl.openFile(secondNode)
+  regCtrl.getEditorManager().simulateEvict(secondId, { line: 1, column: 1 })
+  assert.equal(regSt().files[secondId]?.evicted, true, '触发 onTabEvicted 后干净标签应标记为 evicted: true')
+  const readBeforeEvicted = calls.filter(entry => entry.action === 'readFile').length
+  await regCtrl.openFile(secondNode)
+  assert.ok(calls.filter(entry => entry.action === 'readFile').length > readBeforeEvicted, 'openFile 遇到已驱逐干净标签必须重载')
+  assert.notEqual(regSt().files[secondId].evicted, true)
+  await regCtrl.openFile(targetNode)
+
+  // 4. 重命名文件时，已打开的 history 标签应保留独立 history: 前缀 ID，且不与文件标签碰撞
+  const histOpened = await regCtrl.openFileHistory({ workspaceId: 'ws-a', path: 'src/index.js', name: 'index.js' })
+  assert.equal(histOpened, true)
+  const oldHistId = `history:${targetId}`
+  assert.ok(regSt().tabs.some(tab => tab.id === oldHistId && tab.kind === 'history'))
+  regCtrl.beginRenameInline(targetNode)
+  regCtrl.setInlineEditValue('renamed-reg.js')
+  const renamedOk = await regCtrl.confirmInlineEdit()
+  assert.equal(renamedOk, true)
+  const newFileId = fileKey('ws-a', 'src/renamed-reg.js')
+  const newHistId = `history:${newFileId}`
+  assert.ok(regSt().tabs.some(tab => tab.id === newFileId && (tab.kind ?? 'file') === 'file'), '重命名后文件标签 ID 应更新')
+  assert.ok(regSt().tabs.some(tab => tab.id === newHistId && tab.kind === 'history'), '重命名后 history 标签应保留独立 history: ID')
+  assert.ok(regSt().historyTabs[newHistId] !== undefined, 'historyTabs 状态应同步迁移至新 ID')
+
+  // 5. 关闭 history 标签不得删除同名可编辑文件的脏草稿（切走再切回验证脏草稿仍在）
+  await regCtrl.closeTab(newHistId)
+  assert.equal(regSt().tabs.some(tab => tab.id === newHistId), false)
+  assert.equal(regSt().files[newFileId].dirty, true, '关闭 history 标签不得清除文件标签 dirty 状态')
+  regCtrl.syncContext({ visible: false, chatId: 'chat-reg', workspacePath: 'D:/work/alpha' })
+  regCtrl.sleepNow()
+  regCtrl.syncContext({ visible: true, chatId: 'chat-reg', workspacePath: 'D:/work/alpha' })
+  await settle()
+  await settle()
+  await settle()
+  assert.equal(regSt().files[newFileId].dirty, true, '关闭 history 标签后，文件的 dirtyDrafts 仍应完整保留')
+
+  regCtrl.dispose()
 }
 
 console.log('client: 全部断言通过')

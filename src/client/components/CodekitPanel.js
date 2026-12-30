@@ -55,6 +55,11 @@ export function createCodekitPanel(React, primitives, components) {
     const [quickOpenOpen, setQuickOpenOpen] = React.useState(false)
     const quickOpenOpenRef = React.useRef(false)
     quickOpenOpenRef.current = quickOpenOpen
+    const dtRuntime = controller.getDevtoolsRuntime?.() ?? null
+    const DevtoolsModalComp = React.useMemo(
+      () => (dtRuntime !== null ? dtRuntime.createDevtoolsModal(React, { Icons }).DevtoolsModal : null),
+      [dtRuntime],
+    )
 
     React.useEffect(() => {
       const root = rootRef.current
@@ -150,8 +155,35 @@ export function createCodekitPanel(React, primitives, components) {
     React.useEffect(() => {
       if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return undefined
       const onKeyDown = event => {
+        if (event.isComposing === true || event.keyCode === 229) return
         const key = String(event.key).toLowerCase()
-        // Alt+P（Mac: Option+P）：打开代码工作台内部 Quick Open（规避宿主 Ctrl+P 全局抢占）。
+        if (key === 'escape') {
+          if (event.defaultPrevented === true) return
+          const cur = stateRef.current
+          if (cur.devtools?.open === true && controller.getDevtoolsRuntime?.() === null) {
+            event.preventDefault()
+            event.stopPropagation?.()
+            controller.closeDevtools()
+          } else if (cur.blameHover !== null) {
+            event.preventDefault()
+            event.stopPropagation?.()
+            controller.dismissBlameHover?.()
+          } else if (cur.selectionCapsule !== null) {
+            event.preventDefault()
+            event.stopPropagation?.()
+            controller.dismissSelectionCapsule?.()
+          }
+          return
+        }
+        const closeAllMenus = () => {
+          setTabMenu(null)
+          setExplorerMenu(null)
+          controller.closeTreeContextMenu()
+          controller.closeEditorContextMenu?.()
+          controller.dismissBlameHover?.()
+          controller.dismissSelectionCapsule?.()
+        }
+        // Alt+P（Mac: Option+P）：打开代码工作台内部 Quick Open；Alt+T 打开/关闭文本转换工具。
         if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
           if (event.code !== 'KeyP' && key !== 'p' && event.code !== 'KeyT' && key !== 't') return
           const root = rootRef.current
@@ -165,12 +197,12 @@ export function createCodekitPanel(React, primitives, components) {
             || stateRef.current.pendingDelete !== null || stateRef.current.editorSettings.open === true
             || stateRef.current.gitAction !== null) {
             event.preventDefault()
+            event.stopPropagation?.()
             return
           }
           event.preventDefault()
-          setTabMenu(null)
-          setExplorerMenu(null)
-          controller.closeTreeContextMenu()
+          event.stopPropagation?.()
+          closeAllMenus()
           if (event.code === 'KeyT' || key === 't') {
             if (quickOpenOpenRef.current) return
             if (stateRef.current.devtools?.open === true) controller.closeDevtools()
@@ -193,13 +225,16 @@ export function createCodekitPanel(React, primitives, components) {
           const root = rootRef.current
           if (root === null || root === undefined || root.isConnected === false) return
           if (typeof root.getClientRects === 'function' && root.getClientRects().length === 0) return
-          if (stateRef.current.pendingClose !== null || stateRef.current.search.confirmReplaceAll !== null
+          const target = event.target
+          const tagName = typeof target?.tagName === 'string' ? target.tagName.toLowerCase() : ''
+          const targetIsEditable = tagName === 'input' || tagName === 'textarea' || tagName === 'select' || target?.isContentEditable === true
+          if (targetIsEditable && typeof root.contains === 'function' && !root.contains(target)) return
+          if (quickOpenOpenRef.current || stateRef.current.pendingClose !== null || stateRef.current.search.confirmReplaceAll !== null
             || stateRef.current.pendingDelete !== null || stateRef.current.editorSettings.open === true
             || stateRef.current.gitAction !== null || stateRef.current.devtools?.open === true) return
           event.preventDefault()
-          setTabMenu(null)
-          setExplorerMenu(null)
-          controller.closeTreeContextMenu()
+          event.stopPropagation?.()
+          closeAllMenus()
           void controller.toggleTerminal()
           return
         }
@@ -213,9 +248,8 @@ export function createCodekitPanel(React, primitives, components) {
           const targetIsEditable = tagName === 'input' || tagName === 'textarea' || tagName === 'select' || target?.isContentEditable === true
           if (targetIsEditable && typeof root.contains === 'function' && !root.contains(target)) return
           event.preventDefault()
-          setTabMenu(null)
-          setExplorerMenu(null)
-          controller.closeTreeContextMenu()
+          event.stopPropagation?.()
+          closeAllMenus()
           if (quickOpenOpenRef.current || stateRef.current.devtools?.open === true) return
           if (stateRef.current.pendingClose !== null || stateRef.current.search.confirmReplaceAll !== null
             || stateRef.current.pendingDelete !== null || stateRef.current.editorSettings.open === true
@@ -237,15 +271,16 @@ export function createCodekitPanel(React, primitives, components) {
         const tagName = typeof target?.tagName === 'string' ? target.tagName.toLowerCase() : ''
         const targetIsEditable = tagName === 'input' || tagName === 'textarea' || tagName === 'select' || target?.isContentEditable === true
         if (targetIsEditable && typeof root.contains === 'function' && !root.contains(target)) return
-        controller.closeTreeContextMenu()
-        if (stateRef.current.pendingClose !== null || stateRef.current.search.confirmReplaceAll !== null
+        closeAllMenus()
+        if (quickOpenOpenRef.current || stateRef.current.pendingClose !== null || stateRef.current.search.confirmReplaceAll !== null
           || stateRef.current.pendingDelete !== null || stateRef.current.editorSettings.open === true
           || stateRef.current.gitAction !== null || stateRef.current.devtools?.open === true) {
           event.preventDefault()
+          event.stopPropagation?.()
           return
         }
         event.preventDefault()
-        setTabMenu(null)
+        event.stopPropagation?.()
         const activeId = stateRef.current.activeTabId
         if (activeId !== null) void controller.saveTab(activeId)
       }
@@ -595,7 +630,7 @@ export function createCodekitPanel(React, primitives, components) {
                 'aria-selected': isExplorer,
                 onClick: () => {
                   setExplorerMenu(null)
-                  controller.selectView('explorer')
+                  if (!isExplorer) controller.selectView('explorer')
                 },
               }, Icons.explorer(13), h('span', null, t('sidebarFiles'))),
               h('button', {
@@ -607,8 +642,7 @@ export function createCodekitPanel(React, primitives, components) {
                 'aria-selected': !isExplorer,
                 onClick: () => {
                   setExplorerMenu(null)
-                  if (state.view === 'search') controller.selectView('search')
-                  else controller.openSearchPanel({ replace: false })
+                  controller.openSearchPanel({ replace: false })
                 },
               }, Icons.search(13), h('span', null, t('sidebarSearch'))),
             ),
@@ -843,29 +877,25 @@ export function createCodekitPanel(React, primitives, components) {
         ? h(EditorSettingsDialog, { settings: state.editorSettings, terminal: state.terminal, controller, t })
         : null,
       state.devtools?.open === true
-        ? (() => {
-          const dtRuntime = controller.getDevtoolsRuntime?.() ?? null
-          if (dtRuntime === null) {
-            return h('div', {
-              className: 'dck-mask',
-              role: 'presentation',
-              onMouseDown: event => { if (event.target === event.currentTarget) controller.closeDevtools() },
-            },
-            h('div', {
-              className: 'dck-modal',
-              role: 'dialog',
-              'aria-modal': 'true',
-              'aria-label': t('dtTitle'),
-              style: { padding: '20px', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '12px' },
-            },
-              state.devtools.error !== null
-                ? h('div', { role: 'alert', style: { color: 'var(--dck-danger)', fontSize: '12px' } }, state.devtools.error)
-                : h('div', { role: 'status', style: { color: 'var(--dck-dim)', fontSize: '12px' } }, t('dtLoading')),
-              h('button', { type: 'button', className: 'dck-btn', onClick: () => controller.closeDevtools() }, t('dialogClose')),
-            ))
-          }
-          const { DevtoolsModal } = dtRuntime.createDevtoolsModal(React, { Icons })
-          return h(DevtoolsModal, {
+        ? (DevtoolsModalComp === null
+          ? h('div', {
+            className: 'dck-mask',
+            role: 'presentation',
+            onMouseDown: event => { if (event.target === event.currentTarget) controller.closeDevtools() },
+          },
+          h('div', {
+            className: 'dck-modal',
+            role: 'dialog',
+            'aria-modal': 'true',
+            'aria-label': t('dtTitle'),
+            style: { padding: '20px', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '12px' },
+          },
+            state.devtools.error !== null
+              ? h('div', { role: 'alert', style: { color: 'var(--dck-danger)', fontSize: '12px' } }, state.devtools.error)
+              : h('div', { role: 'status', style: { color: 'var(--dck-dim)', fontSize: '12px' } }, t('dtLoading')),
+            h('button', { type: 'button', className: 'dck-btn', onClick: () => controller.closeDevtools() }, t('dialogClose')),
+          ))
+          : h(DevtoolsModalComp, {
             open: true,
             initialTab: state.devtools.tab,
             initialSubMode: state.devtools.subMode,
@@ -877,8 +907,7 @@ export function createCodekitPanel(React, primitives, components) {
             onSendToChat: (text, label) => { void controller.sendDevtoolsOutputToChat(text, label) },
             t,
             localeCode,
-          })
-        })()
+          }))
         : null,
       state.pendingClose !== null
         ? h(UnsavedCloseDialog, {

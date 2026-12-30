@@ -73,13 +73,31 @@ const GIT_WRITE_ACTIONS = new Map([
   ['gitCreateBranch', 'createBranch'],
 ])
 
-function sendJson(res, status, payload) {
+const MAX_TERMINAL_WRITE_BUFFER_BYTES = 2 * 1024 * 1024
+
+function isLoopbackHost(hostHeader) {
+  if (hostHeader === '') return true
+  const raw = hostHeader.trim().toLowerCase()
+  if (raw.startsWith('[')) {
+    const end = raw.indexOf(']')
+    if (end < 0) return false
+    const host = raw.slice(0, end + 1)
+    return host === '[::1]' || host === '[0:0:0:0:0:0:0:1]'
+  }
+  const host = raw.split(':')[0]
+  return host === '127.0.0.1' || host === 'localhost'
+}
+
+function sendJson(res, status, payload, { closeAfter = false } = {}) {
+  if (res.headersSent || res.writableEnded || res.destroyed) return
   const body = JSON.stringify(payload)
-  res.writeHead(status, {
+  const headers = {
     'content-type': 'application/json; charset=utf-8',
     'content-length': Buffer.byteLength(body),
     'cache-control': 'no-store',
-  })
+  }
+  if (closeAfter) headers.connection = 'close'
+  res.writeHead(status, headers)
   res.end(body)
 }
 
@@ -103,8 +121,10 @@ async function readJsonBody(req, limit) {
     const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
     size += buffer.length
     if (size > limit) {
-      if (typeof req.destroy === 'function') req.destroy()
-      throw new CodekitError('请求体过大', 'body-too-large', 413)
+      if (typeof req.pause === 'function') req.pause()
+      const err = new CodekitError('请求体过大', 'body-too-large', 413)
+      err.closeConnection = true
+      throw err
     }
     chunks.push(buffer)
   }
@@ -161,6 +181,10 @@ export function createApiHandler({
         sendJson(res, 403, { ok: false, error: { code: 'csrf-rejected', message: '缺少必要的同源校验头' } })
         return
       }
+      if (!isLoopbackHost(readHeader(req, 'host'))) {
+        sendJson(res, 403, { ok: false, error: { code: 'host-rejected', message: '已拒绝非本地 Host 请求' } })
+        return
+      }
       const url = new URL(req.url ?? '/', 'http://127.0.0.1')
       if (!url.pathname.startsWith(prefix)) {
         sendJson(res, 404, { ok: false, error: { code: 'unknown-endpoint', message: '未知接口' } })
@@ -215,7 +239,24 @@ export function createApiHandler({
         if (searchService === null || typeof searchService?.replace !== 'function') {
           throw new CodekitError('全局搜索服务不可用', 'search-unavailable', 503)
         }
-        sendJson(res, 200, { ok: true, value: await searchService.replace(body) })
+        const abort = new AbortController()
+        const onClose = () => {
+          if (!res.writableEnded) abort.abort()
+        }
+        res.on?.('close', onClose)
+        try {
+          const result = await searchService.replace(body, { signal: abort.signal })
+          if (typeof gitService?.invalidateFileCache === 'function' && Array.isArray(result?.results)) {
+            for (const item of result.results) {
+              if (item?.changed === true && typeof item.relativePath === 'string') {
+                void gitService.invalidateFileCache({ sessionId: body.sessionId, workspaceId: item.workspaceId ?? body.workspaceId }, item.relativePath)
+              }
+            }
+          }
+          sendJson(res, 200, { ok: true, value: result })
+        } finally {
+          res.off?.('close', onClose)
+        }
         return
       }
       if (action === 'createEntry' || action === 'renameEntry' || action === 'prepareDelete'
@@ -231,6 +272,7 @@ export function createApiHandler({
         if (terminalService === null || typeof terminalService?.attachStream !== 'function') {
           throw new CodekitError('集成终端服务不可用', 'terminal-unavailable', 503)
         }
+        if (res.writableEnded || res.destroyed) return
         res.writeHead(200, {
           'content-type': 'application/x-ndjson; charset=utf-8',
           'cache-control': 'no-store',
@@ -243,7 +285,10 @@ export function createApiHandler({
           detach = terminalService.attachStream(
             body,
             event => {
-              if (!res.writableEnded && !res.destroyed) res.write(`${JSON.stringify(event)}\n`)
+              if (res.writableEnded || res.destroyed || (res.writableLength ?? 0) > MAX_TERMINAL_WRITE_BUFFER_BYTES) {
+                throw new Error('terminal stream disconnected or backpressure exceeded')
+              }
+              res.write(`${JSON.stringify(event)}\n`)
             },
             () => {
               if (!res.writableEnded && !res.destroyed) res.end()
@@ -301,7 +346,13 @@ export function createApiHandler({
         if (gitService === null) throw new CodekitError('Git 服务不可用', 'git-unavailable', 503)
         const method = GIT_WRITE_ACTIONS.get(action)
         if (typeof gitService[method] !== 'function') throw new CodekitError('Git 服务不可用', 'git-unavailable', 503)
-        sendJson(res, 200, { ok: true, value: await gitService[method](body) })
+        const value = await gitService[method](body)
+        if (action === 'gitReset' || (action === 'gitCreateBranch' && value?.checkedOut === true)) {
+          if (typeof indexService?.refresh === 'function') {
+            void indexService.refresh({ sessionId: body.sessionId, workspaceId: body.workspaceId }).catch(() => {})
+          }
+        }
+        sendJson(res, 200, { ok: true, value })
         return
       }
       let value
@@ -317,7 +368,7 @@ export function createApiHandler({
           void gitService.invalidateFileCache({ sessionId: body.sessionId, workspaceId: body.workspaceId }, body.path)
         }
       } else if (action === 'evictPathIndex') {
-        indexService?.evict?.()
+        indexService?.evict?.(body.workspaceId)
         value = { ok: true }
       } else {
         if (indexService === null || typeof indexService?.getSnapshot !== 'function') {
@@ -334,7 +385,11 @@ export function createApiHandler({
       sendJson(res, 200, { ok: true, value })
     } catch (error) {
       if (error instanceof CodekitError) {
-        sendJson(res, error.status, { ok: false, error: { code: error.code, message: error.message } })
+        const closeAfter = error.closeConnection === true
+        sendJson(res, error.status, { ok: false, error: { code: error.code, message: error.message } }, { closeAfter })
+        if (closeAfter && typeof req.destroy === 'function') {
+          res.once?.('finish', () => req.destroy())
+        }
         return
       }
       sendJson(res, 500, {

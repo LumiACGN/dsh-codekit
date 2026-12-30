@@ -10,14 +10,15 @@ const PanelIcon=({size=20}={})=>h('span',{style:{display:'inline-flex',alignItem
 function CodekitRightTab(p){
 const loader=p.codekitLoader,coord=p.codekitCoordinator
 const info=typeof p.useTabInfo==='function'?p.useTabInfo(v=>v):null
-const sid=p.sessionId??info?.tab?.sessionId??coord.activeSessionId()
+const sid=p.sessionId??info?.tab?.sessionId??null
 const vis=info?.tab?.visible!==undefined?Boolean(info.tab.visible):true
 const mid=React.useMemo(()=>coord.nextMountId(),[coord])
 const snap=React.useSyncExternalStore(coord.subscribe,coord.getSnapshot)
 const isOwner=snap.ownerMountId===mid&&vis
 const[loaded,setLoaded]=React.useState(()=>loader.current())
 const[err,setErr]=React.useState(null),[tryN,setTryN]=React.useState(0)
-React.useEffect(()=>{coord.registerMount(mid,sid,vis);return()=>coord.unregisterMount(mid)},[coord,mid,sid,vis])
+React.useEffect(()=>{coord.registerMount(mid,sid,vis)},[coord,mid,sid,vis])
+React.useEffect(()=>()=>coord.unregisterMount(mid),[coord,mid])
 React.useEffect(()=>{
 if(!isOwner)return
 if(loaded){loaded.controller.syncContext({visible:true,chatId:snap.activeChatId,workspacePath:snap.workspacePath});return}
@@ -43,7 +44,7 @@ const watch=id=>{if(bId===id)return;bOff?.();bOff=null;bId=id;const s=id&&svc('s
 const sync=()=>{
 if(off)return
 const fg=fgId();let own=null
-for(const e of mounts.values()){if(!e.visible)continue;if(fg&&e.sessionId===fg){own=e;break}if(!own)own=e}
+for(const e of mounts.values()){if(!e.visible)continue;if(fg){if(e.sessionId===fg){own=e;break}if(!e.sessionId&&!own)own=e}else if(!own)own=e}
 const cid=own?(own.sessionId??fg):fg,wd=own?wdOf(cid):null
 watch(own?cid:null)
 const oid=own?own.mountId:null
@@ -68,7 +69,7 @@ return(rt=mod.createPanelRuntime({React,primitives:PRIMITIVES,requireAsync:s=>re
 }).catch(e=>{pend=null;throw e}))
 }}
 ctx.effect(()=>()=>{off=true;sOff?.();bOff?.();sOff=bOff=null;mounts.clear();subs.clear();rt?.dispose();rt=pend=null},'codekit:rt')
-const regSc=sc=>sc.register({id:'codekit.open',label:()=>shellT('panel'),aliases:['codekit','code workbench','editor'],defaults:{'desktop:macos':{code:'Backslash',modifiers:['alt']},'desktop:windows':{code:'Backslash',modifiers:['alt']},'desktop:linux':{code:'Backslash',modifiers:['alt']},'web:macos':{code:'Backslash',modifiers:['primary','alt']},'web:windows':{code:'Backslash',modifiers:['primary','alt']}},regions:['page','editable','terminal'],modals:[],resolve:({target:el})=>{const sr=svc('sidebarRight'),t=sr?.commandTarget?.(el);return t?{status:'handled',run:()=>sr.openTabFromTarget('codekit',t)}:{status:'blocked',reason:shellT('noSession')}}})
+const regSc=sc=>sc.register({id:'codekit.open',label:()=>shellT('panel'),aliases:['codekit','code workbench','editor'],defaults:{'desktop:macos':{code:'Backslash',modifiers:['alt']},'desktop:windows':{code:'Backslash',modifiers:['alt']},'desktop:linux':{code:'Backslash',modifiers:['alt']},'web:macos':{code:'Backslash',modifiers:['primary','alt']},'web:windows':{code:'Backslash',modifiers:['primary','alt']},'web:linux':{code:'Backslash',modifiers:['primary','alt']}},regions:['page','editable','terminal'],modals:[],resolve:({target:el})=>{const sr=svc('sidebarRight'),t=sr?.commandTarget?.(el);return t?{status:'handled',run:()=>sr.openTabFromTarget('codekit',t)}:{status:'blocked',reason:shellT('noSession')}}})
 if(typeof ctx.inject==='function')ctx.inject(['shortcuts'],s=>s.effect(()=>regSc(s.shortcuts),'codekit:sc'));else{const sc=svc('shortcuts');if(typeof sc?.register==='function')ctx.effect(()=>regSc(sc),'codekit:sc')}
 ctx.effect(()=>ctx.sidebarRightTabs.register({id:TAB_ID,kind:'codekit',priority:'extension',keepMounted:false,title:()=>shellT('panel'),guide:[{id:'codekit',commandId:'codekit.open',order:5,title:()=>shellT('panel'),description:()=>shellT('guideDesc'),icon:PanelIcon}]}),'codekit:tab')
 ctx.effect(()=>ctx.slots.inject('sidebar.right.pane.tab',()=>ctx.slots.register({name:'sidebar.right.pane.tab',key:TAB_ID,locale:NS,inject:()=>({codekitLoader:loader,codekitCoordinator:coord})},CodekitRightTab)),'codekit:body')

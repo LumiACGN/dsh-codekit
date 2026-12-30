@@ -44,15 +44,24 @@ function parseDateMatch(text) {
   const ms = m[7] === undefined ? 0 : Number(m[7].padEnd(3, '0'))
   if (mo < 1 || mo > 12 || d < 1 || d > 31 || hh > 23 || mm > 59 || ss > 59) return null
   const hasTz = Boolean(m[8] || m[9])
+  const pad = (v, n = 2) => String(v).padStart(n, '0')
   let date
   if (hasTz) {
-    const iso = text.replace(/\//gu, '-').replace(' ', 'T')
+    const tz = m[8] ? 'Z' : (m[9].includes(':') ? m[9] : `${m[9].slice(0, 3)}:${m[9].slice(3)}`)
+    const iso = `${pad(y, 4)}-${pad(mo)}-${pad(d)}T${pad(hh)}:${pad(mm)}:${pad(ss)}.${String(ms).padStart(3, '0')}${tz}`
     date = new Date(iso)
+    // 校验无日历溢出（例如 2024-02-30T12:00:00Z）
+    const offsetMin = m[8] ? 0 : (tz[0] === '-' ? -1 : 1) * (Number(tz.slice(1, 3)) * 60 + Number(tz.slice(4, 6)))
+    const check = new Date(date.getTime() + offsetMin * 60_000)
+    if (!Number.isFinite(date.getTime()) || check.getUTCFullYear() !== y || check.getUTCMonth() !== mo - 1 || check.getUTCDate() !== d) {
+      return null
+    }
   } else {
     date = new Date(y, mo - 1, d, hh, mm, ss, ms)
+    if (!Number.isFinite(date.getTime()) || date.getFullYear() !== y || date.getMonth() !== mo - 1 || date.getDate() !== d) {
+      return null
+    }
   }
-  if (!Number.isFinite(date.getTime())) return null
-  if (!hasTz && (date.getFullYear() !== y || date.getMonth() !== mo - 1 || date.getDate() !== d)) return null
   return date
 }
 
