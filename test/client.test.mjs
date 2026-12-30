@@ -996,18 +996,24 @@ assert.deepEqual(
   Object.keys(enDictionary).sort(),
   '中英文客户端词典的键应完全对称',
 )
-assert.equal(zhDictionary.panel, '代码浏览')
+assert.equal(zhDictionary.panel, '代码工作台')
+assert.equal(enDictionary.panel, 'Code Workbench')
 assert.deepEqual(
   registrations.map(item => `${item.options.name}#${item.options.key ?? item.options.id}`),
   ['sidebar.panellist#codekit', 'main#codekit'],
 )
 assert.equal(registrations[0].options.order, 21)
-assert.equal(registrations[0].options.label(), '代码浏览')
+assert.equal(registrations[0].options.label(), '代码工作台')
 
 const sidebarEntry = registrations.find(item => item.options.name === 'sidebar.panellist')
 const mainEntry = registrations.find(item => item.options.name === 'main')
 const entryIcon = sidebarEntry.Component({ size: 20 })
 assert.equal(typeof entryIcon.type, 'string')
+const entrySvg = entryIcon.children?.[0]
+assert.equal(entrySvg?.type, 'svg')
+assert.equal(entrySvg?.props?.fill, 'none')
+assert.equal(entrySvg?.props?.stroke, 'currentColor')
+assert.equal((entrySvg?.children ?? []).some(child => child?.type === 'rect'), false, '侧栏图标不应套实心底框')
 const face = mainEntry.options.inject()
 assert.equal(typeof face.codekitLoader.ensure, 'function')
 assert.equal(face.codekitLoader.locale, fakeCtx.locale)

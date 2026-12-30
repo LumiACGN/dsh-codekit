@@ -1,7 +1,7 @@
 {
   "meta": {
-    "title": "代码浏览",
-    "description": "面向 DeepSeek Harness 的极轻量多工作区代码浏览与编辑插件：懒加载文件树、按需加载 CodeMirror 6 编辑器、Quick Open 快速定位、流式全局搜索与精确替换、右键文件管理及回收站安全删除，零运行时依赖。",
+    "title": "代码工作台",
+    "description": "面向 DeepSeek Harness 的极轻量多工作区代码工作台（CodeKit）：懒加载文件树、按需加载 CodeMirror 6 编辑器、Quick Open 快速定位、流式全局搜索与精确替换、右键文件管理及回收站安全删除，零运行时依赖。",
     "detail": "docs/DETAIL.zh.md"
   }
 }

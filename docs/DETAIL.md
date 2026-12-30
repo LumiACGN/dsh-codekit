@@ -11,7 +11,7 @@
 ## Getting Started
 
 1. Install and enable `@lumiacgn/dsh-codekit`.
-2. Open **Code browsing** from the sidebar.
+2. Open **Code Workbench** from the sidebar.
 3. Click any file in the explorer or press `Ctrl+P` (`Cmd+P`) to jump straight to a file or line; edit and save with `Ctrl+S` (`Cmd+S`).
 
 ## Security Guarantees

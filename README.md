@@ -3,9 +3,9 @@
 [![test](https://github.com/LumiACGN/dsh-codekit/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/LumiACGN/dsh-codekit/actions/workflows/test.yml)
 [![npm](https://img.shields.io/npm/v/@lumiacgn/dsh-codekit.svg)](https://www.npmjs.com/package/@lumiacgn/dsh-codekit)
 [![license: MITNC-1.0](https://img.shields.io/badge/license-MITNC--1.0-red.svg)](LICENSE)
-[![DSH](https://img.shields.io/badge/DSH-%5E0.4.0--rc.2-4c8dff.svg)](https://github.com/deepseek-ai/deepseek-harness)
+[![DSH](https://img.shields.io/badge/DSH-%5E0.4.0--rc.1-4c8dff.svg)](https://github.com/deepseek-ai/deepseek-harness)
 
-面向 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的极轻量多工作区代码浏览与编辑插件：懒加载文件树、按需加载 CodeMirror 6 编辑器、Quick Open 快速定位、流式全局搜索与精确替换，以及右键文件管理闭环。
+面向 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的极轻量多工作区代码工作台插件：懒加载文件树、按需加载 CodeMirror 6 编辑器、Quick Open 快速定位、流式全局搜索与精确替换，以及右键文件管理闭环。
 
 > 零运行时第三方依赖，不引入 Electron、Monaco 或常驻 `fs.watch`。启动时仅加载不足 7 KiB 的入口壳，主面板、编辑器内核、Quick Open、搜索函数与 16 个语言分片均按需懒加载。
 

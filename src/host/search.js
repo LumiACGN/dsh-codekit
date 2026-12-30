@@ -117,7 +117,7 @@ export function createSearchService(ctx, options = {}) {
   let disposed = false
 
   function ensureNotDisposed() {
-    if (disposed) throw new CodekitError('代码浏览插件已停用', 'search-disposed', 503)
+    if (disposed) throw new CodekitError('代码工作台插件已停用', 'search-disposed', 503)
   }
 
   /** 校验并规范化搜索请求（同步抛出 CodekitError）。 */
@@ -873,7 +873,7 @@ export function createSearchService(ctx, options = {}) {
     }
     const results = []
     for (const file of files) {
-      if (disposed) throw new CodekitError('代码浏览插件已停用', 'search-disposed', 503)
+      if (disposed) throw new CodekitError('代码工作台插件已停用', 'search-disposed', 503)
       try {
         results.push(await replaceOneFile(prepared, file))
       } catch (error) {

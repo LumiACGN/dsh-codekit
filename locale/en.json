@@ -1,7 +1,7 @@
 {
   "meta": {
-    "title": "Code browsing",
-    "description": "Lightweight multi-workspace code browsing and editing for DeepSeek Harness: lazy file explorer, on-demand CodeMirror 6 editor, Quick Open, streaming search and scoped replace, context-menu file management, and trash-safe delete with zero runtime dependencies.",
+    "title": "Code Workbench",
+    "description": "Lightweight multi-workspace code workbench (CodeKit) for DeepSeek Harness: lazy file explorer, on-demand CodeMirror 6 editor, Quick Open, streaming search and scoped replace, context-menu file management, and trash-safe delete with zero runtime dependencies.",
     "detail": "docs/DETAIL.md"
   }
 }

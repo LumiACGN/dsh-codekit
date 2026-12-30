@@ -24,7 +24,7 @@ export async function apiRequest(action, payload, options = {}) {
     })
   } catch (error) {
     if (error?.name === 'AbortError') throw error
-    throw new Error('无法连接代码浏览接口，请刷新页面后重试')
+    throw new Error('无法连接代码工作台接口，请刷新页面后重试')
   }
   let envelope = null
   try {
@@ -35,7 +35,7 @@ export async function apiRequest(action, payload, options = {}) {
   if (!response.ok || envelope?.ok !== true) {
     const message = typeof envelope?.error?.message === 'string' && envelope.error.message.length > 0
       ? envelope.error.message
-      : `代码浏览接口请求失败（HTTP ${response.status}）`
+      : `代码工作台接口请求失败（HTTP ${response.status}）`
     const error = new Error(message)
     error.code = envelope?.error?.code
     throw error
@@ -55,14 +55,14 @@ export async function apiStreamRequest(action, payload, options = {}) {
     })
   } catch (error) {
     if (error?.name === 'AbortError') throw error
-    throw new Error('无法连接代码浏览接口，请刷新页面后重试')
+    throw new Error('无法连接代码工作台接口，请刷新页面后重试')
   }
   if (!response.ok) {
     let envelope = null
     try { envelope = await response.json() } catch { envelope = null }
     const message = typeof envelope?.error?.message === 'string' && envelope.error.message.length > 0
       ? envelope.error.message
-      : `代码浏览接口请求失败（HTTP ${response.status}）`
+      : `代码工作台接口请求失败（HTTP ${response.status}）`
     const error = new Error(message)
     error.code = envelope?.error?.code
     throw error

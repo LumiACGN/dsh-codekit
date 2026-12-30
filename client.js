@@ -1,6 +1,6 @@
 /**
  * CodeKit 浏览器端极轻入口壳（< 7 KiB）。
- * 启动时仅注册侧栏入口与 main 槽位占位；用户首次打开「代码浏览」时才按需加载
+ * 启动时仅注册侧栏入口与 main 槽位占位；用户首次打开「代码工作台」时才按需加载
  * `client.panel.js`，编辑器、Quick Open、搜索与语言解析器继续逐级懒加载。
  */
 
@@ -15,13 +15,13 @@ window.__ModuleLoader__.load({
 
     const SHELL_DICTIONARIES = {
       zh: {
-        panel: '代码浏览',
+        panel: '代码工作台',
         loadingPanel: '正在加载 CodeKit…',
         loadPanelError: '无法加载 CodeKit 面板：{message}',
         retry: '重试',
       },
       en: {
-        panel: 'Code browsing',
+        panel: 'Code Workbench',
         loadingPanel: 'Loading CodeKit…',
         loadPanelError: 'Failed to load CodeKit panel: {message}',
         retry: 'Retry',
@@ -41,11 +41,22 @@ window.__ModuleLoader__.load({
       return h('span', {
         style: { display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: size, height: size },
       },
-      h('svg', { width: size, height: size, viewBox: '0 0 20 20', 'aria-hidden': true, focusable: 'false' },
-        h('rect', { key: 'b', x: 1, y: 1, width: 18, height: 18, rx: 5, fill: 'var(--dsw-alias-brand-primary,#3b82f6)' }),
-        h('path', { key: 'l', d: 'M8.1 6.4 4.9 10l3.2 3.6', fill: 'none', stroke: '#fff', strokeWidth: 1.7, strokeLinecap: 'round', strokeLinejoin: 'round' }),
-        h('path', { key: 'r', d: 'm11.9 6.4 3.2 3.6-3.2 3.6', fill: 'none', stroke: '#fff', strokeWidth: 1.7, strokeLinecap: 'round', strokeLinejoin: 'round' }),
-        h('path', { key: 's', d: 'm11.2 5.4-2.4 9.2', fill: 'none', stroke: '#fff', strokeWidth: 1.35, strokeLinecap: 'round' }),
+      h('svg', {
+        width: size,
+        height: size,
+        viewBox: '0 0 16 16',
+        fill: 'none',
+        stroke: 'currentColor',
+        strokeWidth: 1.45,
+        strokeLinecap: 'round',
+        strokeLinejoin: 'round',
+        'aria-hidden': true,
+        focusable: 'false',
+        style: { display: 'block' },
+      },
+        h('path', { key: 'l', d: 'M5.4 4.8 2.2 8l3.2 3.2' }),
+        h('path', { key: 'r', d: 'm10.6 4.8 3.2 3.2-3.2 3.2' }),
+        h('path', { key: 's', d: 'm9.4 3.4-2.8 9.2' }),
       ))
     }
 

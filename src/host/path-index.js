@@ -317,7 +317,7 @@ export function createPathIndexService(ctx, options = {}) {
   }
 
   function ensureNotDisposed() {
-    if (disposed) throw new CodekitError('代码浏览插件已停用', 'index-disposed', 503)
+    if (disposed) throw new CodekitError('代码工作台插件已停用', 'index-disposed', 503)
   }
 
   /** 校验磁盘缓存并只保留四字段记录。 */

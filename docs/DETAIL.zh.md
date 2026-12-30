@@ -1,4 +1,4 @@
-![CodeKit 代码浏览面板：紧凑顶栏、活动栏、懒加载文件树与 CodeMirror 编辑器](preview.svg)
+![CodeKit 代码工作台面板：紧凑顶栏、活动栏、懒加载文件树与 CodeMirror 编辑器](preview.svg)
 
 ## 核心特性
 
@@ -11,7 +11,7 @@
 ## 快速开始
 
 1. 安装并启用 `@lumiacgn/dsh-codekit`；
-2. 点击左侧「代码浏览」打开主面板；
+2. 点击左侧「代码工作台」打开主面板；
 3. 从文件树打开文件或按 `Ctrl+P`（`Cmd+P`）快速定位，编辑后用 `Ctrl+S`（`Cmd+S`）保存。
 
 ## 安全保障

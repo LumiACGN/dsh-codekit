@@ -153,7 +153,7 @@ const fakeCtx = {
   effect(callback) { callback(); return () => {} },
   locale: {
     register() { return () => {} },
-    bind() { return key => key === 'panel' ? '代码浏览' : key },
+    bind() { return key => key === 'panel' ? '代码工作台' : key },
     getLocale() { return { active: 'zh' } },
     subscribe() { return () => {} },
   },
