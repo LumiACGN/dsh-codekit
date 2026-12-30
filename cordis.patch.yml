@@ -1,0 +1,29 @@
+# 代码浏览插件：宿主端注册受认证保护的文件浏览、保存、文件管理（创建/重命名/回收站删除）、
+# 路径索引、全局搜索与系统打开接口；浏览器端注册 DSH 侧边栏入口、main 面板、
+# 复用原生 Menu/Modal 的文件树右键菜单、Quick Open 与全局搜索交互。
+#
+# 文件树只读取已登记的 DSH 工作区，不额外扫描当前会话目录。
+# 内置忽略规则可按需覆盖；重目录只会在用户开启「显示已忽略项」后出现，
+# 且仍保持折叠。路径索引只扫描路径元数据，跳过同一忽略清单，并设置
+# 单工作区条数上限；不会挂载常驻文件系统监听。
+- insert:
+    - id: codekit
+      name: dsh-codekit
+      config:
+        # 手动指定外部编辑器真实可执行文件路径（如 C:\Program Files\Microsoft VS Code\Code.exe）。
+        # 留空时自动探测 VS Code / VS Code Insiders / Cursor 的常见安装目录与 PATH 启动器。
+        externalEditorPath: ''
+        ignoredDirectories:
+          - node_modules
+          - .git
+          - vendor
+          - dist
+          - build
+          - __pycache__
+          - .idea
+          - .vscode
+          - .next
+          - .nuxt
+          - .turbo
+          - .cache
+          - coverage

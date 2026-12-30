@@ -1,0 +1,191 @@
+/**
+ * 工作区文件 HTTP 接口（浏览、读取、保存、流式搜索与安全替换）。
+ *
+ * 与 dsh-source-control 保持同一形态：以 prefix 路由挂在 webServer 上，
+ * 只接受 POST JSON，响应统一为 `{ ok: true, value }` 或
+ * `{ ok: false, error: { code, message } }`。
+ */
+
+import { CodekitError } from './tree.js'
+
+/** 浏览动作的请求体上限：只需要很小的工作区标识与相对路径。 */
+const MAX_BODY_BYTES = 64 * 1024
+
+/** 保存动作的请求体上限：为 2 MiB 文本预留 JSON 转义与协议开销。 */
+const MAX_SAVE_BODY_BYTES = 8 * 1024 * 1024
+
+/** 搜索请求上限：允许携带已打开标签的跳过列表。 */
+const MAX_SEARCH_BODY_BYTES = 256 * 1024
+
+/** 批量替换请求上限：最多包含数千个文件目标。 */
+const MAX_REPLACE_BODY_BYTES = 2 * 1024 * 1024
+
+const ACTIONS = new Set([
+  'bootstrap',
+  'listDirectory',
+  'readFile',
+  'saveFile',
+  'pathIndex',
+  'refreshPathIndex',
+  'searchText',
+  'replaceSearch',
+  'createEntry',
+  'renameEntry',
+  'prepareDelete',
+  'deleteEntry',
+  'revealPath',
+  'openExternal',
+  'externalEditorInfo',
+])
+
+function sendJson(res, status, payload) {
+  const body = JSON.stringify(payload)
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': Buffer.byteLength(body),
+    'cache-control': 'no-store',
+  })
+  res.end(body)
+}
+
+async function readJsonBody(req, limit) {
+  const chunks = []
+  let size = 0
+  for await (const chunk of req) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+    size += buffer.length
+    if (size > limit) throw new CodekitError('请求体过大', 'body-too-large', 413)
+    chunks.push(buffer)
+  }
+  if (chunks.length === 0) return {}
+  const text = Buffer.concat(chunks).toString('utf8')
+  if (text.trim() === '') return {}
+  try {
+    const parsed = JSON.parse(text)
+    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
+  } catch {
+    throw new CodekitError('请求体不是合法 JSON', 'body-invalid', 400)
+  }
+}
+
+/**
+ * 创建 HTTP 处理器。
+ * @param {{
+ *   service: { bootstrap: Function, listDirectory: Function, readFile: Function, saveFile: Function },
+ *   indexService?: { getSnapshot: Function, refresh: Function } | null,
+ *   searchService?: { prepare: Function, runSearch: Function, replace: Function } | null,
+ *   fileOps?: object | null,
+ *   apiPath: string,
+ * }} deps 依赖。
+ * @returns {(req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse) => Promise<void>} 处理器。
+ */
+export function createApiHandler({ service, indexService = null, searchService = null, fileOps = null, apiPath }) {
+  const prefix = apiPath.endsWith('/') ? apiPath : `${apiPath}/`
+
+  return async function handle(req, res) {
+    try {
+      if (req.method !== 'POST') {
+        sendJson(res, 405, { ok: false, error: { code: 'method-not-allowed', message: '代码接口只接受 POST' } })
+        return
+      }
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+      if (!url.pathname.startsWith(prefix)) {
+        sendJson(res, 404, { ok: false, error: { code: 'unknown-endpoint', message: '未知接口' } })
+        return
+      }
+      const action = url.pathname.slice(prefix.length).replace(/\/+$/u, '')
+      if (!ACTIONS.has(action)) {
+        sendJson(res, 404, { ok: false, error: { code: 'unknown-action', message: `未知操作：${action}` } })
+        return
+      }
+      const bodyLimit = action === 'saveFile'
+        ? MAX_SAVE_BODY_BYTES
+        : action === 'replaceSearch'
+          ? MAX_REPLACE_BODY_BYTES
+          : action === 'searchText'
+            ? MAX_SEARCH_BODY_BYTES
+            : MAX_BODY_BYTES
+      const body = await readJsonBody(req, bodyLimit)
+      if (action === 'searchText') {
+        if (searchService === null || typeof searchService?.prepare !== 'function' || typeof searchService?.runSearch !== 'function') {
+          throw new CodekitError('全局搜索服务不可用', 'search-unavailable', 503)
+        }
+        const prepared = searchService.prepare(body)
+        const abort = new AbortController()
+        const onClose = () => {
+          if (!res.writableEnded) abort.abort()
+        }
+        res.on('close', onClose)
+        res.writeHead(200, {
+          'content-type': 'application/x-ndjson; charset=utf-8',
+          'cache-control': 'no-store',
+          'x-content-type-options': 'nosniff',
+        })
+        try {
+          for await (const event of searchService.runSearch(prepared, { signal: abort.signal })) {
+            if (res.writableEnded || res.destroyed) break
+            res.write(`${JSON.stringify(event)}\n`)
+          }
+        } catch (error) {
+          if (!res.writableEnded && !res.destroyed) {
+            res.write(`${JSON.stringify({ type: 'error', message: error instanceof Error ? error.message : String(error) })}\n`)
+          }
+        } finally {
+          res.off?.('close', onClose)
+          if (!res.writableEnded) res.end()
+        }
+        return
+      }
+      if (action === 'replaceSearch') {
+        if (searchService === null || typeof searchService?.replace !== 'function') {
+          throw new CodekitError('全局搜索服务不可用', 'search-unavailable', 503)
+        }
+        sendJson(res, 200, { ok: true, value: await searchService.replace(body) })
+        return
+      }
+      if (action === 'createEntry' || action === 'renameEntry' || action === 'prepareDelete'
+        || action === 'deleteEntry' || action === 'revealPath' || action === 'openExternal'
+        || action === 'externalEditorInfo') {
+        if (fileOps === null) throw new CodekitError('文件操作服务不可用', 'file-ops-unavailable', 503)
+        const method = action === 'revealPath' ? 'reveal' : action
+        if (typeof fileOps[method] !== 'function') throw new CodekitError('文件操作服务不可用', 'file-ops-unavailable', 503)
+        sendJson(res, 200, { ok: true, value: await fileOps[method](body) })
+        return
+      }
+      let value
+      if (action === 'bootstrap') value = service.bootstrap()
+      else if (action === 'listDirectory') value = await service.listDirectory(body)
+      else if (action === 'readFile') value = await service.readFile(body)
+      else if (action === 'saveFile') {
+        value = await service.saveFile(body)
+        // 若外部新增的文件由本插件打开并保存，顺手做一次局部索引 upsert；
+        // 新建、重命名与删除由文件操作服务增量同步索引。
+        if (typeof indexService?.addFile === 'function') {
+          void indexService.addFile(body.workspaceId, body.path).catch(() => {})
+        }
+      }
+      else {
+        if (indexService === null || typeof indexService?.getSnapshot !== 'function') {
+          throw new CodekitError('路径索引服务不可用', 'index-unavailable', 503)
+        }
+        if (action === 'pathIndex') value = await indexService.getSnapshot(body)
+        else {
+          if (typeof indexService.refresh !== 'function') {
+            throw new CodekitError('路径索引服务不可用', 'index-unavailable', 503)
+          }
+          value = await indexService.refresh()
+        }
+      }
+      sendJson(res, 200, { ok: true, value })
+    } catch (error) {
+      if (error instanceof CodekitError) {
+        sendJson(res, error.status, { ok: false, error: { code: error.code, message: error.message } })
+        return
+      }
+      sendJson(res, 500, {
+        ok: false,
+        error: { code: 'internal-error', message: error instanceof Error ? error.message : String(error) },
+      })
+    }
+  }
+}

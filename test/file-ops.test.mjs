@@ -1,0 +1,399 @@
+/**
+ * 文件树写操作测试：名称校验、多级新建、重命名、回收站/永久删除、局部索引同步与系统打开。
+ */
+
+import assert from 'node:assert/strict'
+import fs from 'node:fs/promises'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+import { createApiHandler } from '../src/host/api.js'
+import { createPathIndexService } from '../src/host/path-index.js'
+import {
+  createFileOpsService,
+  detectExternalEditors,
+  explorerTarget,
+  validateCreateRelativePath,
+  validateEditorExecutable,
+  validateEntrySegment,
+  validateRenameName,
+} from '../src/host/file-ops.js'
+
+const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const tempBase = path.join(packageRoot, 'test', '.tmp')
+await fs.mkdir(tempBase, { recursive: true })
+const fixtureRoot = await fs.mkdtemp(path.join(tempBase, 'fileops-'))
+const workspacePath = path.join(fixtureRoot, 'Alpha Workspace 中文')
+await fs.mkdir(path.join(workspacePath, 'src'), { recursive: true })
+await fs.mkdir(path.join(workspacePath, 'docs'), { recursive: true })
+await fs.mkdir(path.join(workspacePath, 'folder', 'nested'), { recursive: true })
+await fs.mkdir(path.join(workspacePath, 'empty-folder'), { recursive: true })
+await fs.writeFile(path.join(workspacePath, 'src', 'index.js'), 'export const answer = 42\n', 'utf8')
+await fs.writeFile(path.join(workspacePath, 'docs', 'readme.md'), '# Docs\n', 'utf8')
+await fs.writeFile(path.join(workspacePath, 'existing.txt'), 'existing\n', 'utf8')
+await fs.writeFile(path.join(workspacePath, 'folder', 'nested', 'deep.txt'), 'deep\n', 'utf8')
+let linkedParentReady = false
+try {
+  await fs.symlink(path.join(workspacePath, 'src'), path.join(workspacePath, 'linked-src'), process.platform === 'win32' ? 'junction' : 'dir')
+  linkedParentReady = true
+} catch {
+  // Windows 未开启开发者模式时可能无法创建目录链接；其余测试仍然有效。
+}
+
+const workspaces = [{ id: 'ws-a', title: 'Alpha', defaultEnvironmentId: 'env-a' }]
+const ctx = {
+  get(name) {
+    return name === 'workspaceRegistry'
+      ? {
+        list: () => workspaces,
+        environments: { mainDirectory: () => workspacePath, get() { return undefined } },
+      }
+      : undefined
+  },
+}
+
+const indexCalls = []
+const indexService = {
+  async addFile(workspaceId, relativePath) { indexCalls.push(['addFile', workspaceId, relativePath]) },
+  async renamePath(workspaceId, oldPath, newPath) { indexCalls.push(['renamePath', workspaceId, oldPath, newPath]) },
+  async removePath(workspaceId, relativePath) { indexCalls.push(['removePath', workspaceId, relativePath]) },
+}
+const trashed = []
+let launched = null
+const service = createFileOpsService(ctx, {
+  indexService,
+  electronShell: null,
+  trashItem: async target => {
+    trashed.push(target)
+    await fs.rm(target, { recursive: true, force: false })
+  },
+  launchEditor: async payload => {
+    launched = payload
+    return { ok: true }
+  },
+})
+
+// ------------------------------------------------------------ 名称与路径校验
+
+assert.equal(validateEntrySegment('notes.md'), 'notes.md')
+assert.equal(validateEntrySegment('中文 名称.txt'), '中文 名称.txt')
+for (const bad of ['', '.', '..', 'a/b', 'a\\b', 'a:b', 'bad?', 'CON', 'con.txt', 'COM1', 'name.', 'name ', 'x'.repeat(256)]) {
+  assert.throws(() => validateEntrySegment(bad), error => error.code === 'invalid-name', `应拒绝非法名称：${bad}`)
+}
+assert.equal(validateCreateRelativePath('utils/format.ts', 'file'), 'utils/format.ts')
+assert.throws(() => validateCreateRelativePath('a//b.txt', 'file'), error => error.code === 'invalid-name')
+assert.throws(() => validateCreateRelativePath('../x.txt', 'file'), error => error.code === 'invalid-name')
+assert.throws(() => validateCreateRelativePath('/root.txt', 'file'), error => error.code === 'invalid-name')
+assert.throws(() => validateCreateRelativePath('a/b', 'folder'), error => error.code === 'invalid-name')
+assert.equal(validateRenameName('新名字.txt'), '新名字.txt')
+assert.throws(() => validateRenameName('a/b'), error => error.code === 'invalid-name')
+
+// ------------------------------------------------------------ 新建
+
+const createdFile = await service.createEntry({ workspaceId: 'ws-a', parentPath: 'src', name: 'new.txt', kind: 'file' })
+assert.equal(createdFile.relativePath, 'src/new.txt')
+assert.equal(createdFile.kind, 'file')
+assert.equal(await fs.readFile(path.join(workspacePath, 'src', 'new.txt'), 'utf8'), '')
+assert.deepEqual(indexCalls.at(-1), ['addFile', 'ws-a', 'src/new.txt'])
+
+const nested = await service.createEntry({ workspaceId: 'ws-a', parentPath: 'src', name: 'utils/format.ts', kind: 'file' })
+assert.equal(nested.relativePath, 'src/utils/format.ts')
+assert.equal(nested.name, 'format.ts')
+assert.deepEqual(nested.createdDirectories, ['src/utils'])
+assert.equal((await fs.stat(path.join(workspacePath, 'src', 'utils'))).isDirectory(), true)
+assert.equal(await fs.readFile(path.join(workspacePath, 'src', 'utils', 'format.ts'), 'utf8'), '')
+assert.deepEqual(indexCalls.at(-1), ['addFile', 'ws-a', 'src/utils/format.ts'])
+
+const folder = await service.createEntry({ workspaceId: 'ws-a', parentPath: '', name: 'New Folder 中文', kind: 'folder' })
+assert.equal(folder.relativePath, 'New Folder 中文')
+assert.equal((await fs.stat(path.join(workspacePath, 'New Folder 中文'))).isDirectory(), true)
+
+await assert.rejects(
+  service.createEntry({ workspaceId: 'ws-a', parentPath: 'src', name: 'index.js', kind: 'file' }),
+  error => error.code === 'already-exists',
+)
+await assert.rejects(
+  service.createEntry({ workspaceId: 'ws-a', parentPath: '', name: 'New Folder 中文', kind: 'folder' }),
+  error => error.code === 'already-exists',
+)
+await assert.rejects(
+  service.createEntry({ workspaceId: 'ws-a', parentPath: 'src', name: 'index.js/child.txt', kind: 'file' }),
+  error => error.code === 'already-exists',
+)
+await assert.rejects(
+  service.createEntry({ workspaceId: 'ws-missing', parentPath: '', name: 'x.txt', kind: 'file' }),
+  error => error.code === 'workspace-not-found',
+)
+if (linkedParentReady) {
+  await assert.rejects(
+    service.createEntry({ workspaceId: 'ws-a', parentPath: 'linked-src', name: 'through-link.txt', kind: 'file' }),
+    error => error.code === 'symlink-not-supported',
+    '不得通过工作区内的符号链接目录创建文件',
+  )
+  assert.equal(await fs.stat(path.join(workspacePath, 'src', 'through-link.txt')).then(() => true, () => false), false)
+  await assert.rejects(
+    service.renameEntry({ workspaceId: 'ws-a', relativePath: 'linked-src/new.txt', newName: 'linked-new.txt' }),
+    error => error.code === 'symlink-not-supported',
+    '不得通过符号链接目录重命名文件',
+  )
+  await assert.rejects(
+    service.prepareDelete({ workspaceId: 'ws-a', relativePath: 'linked-src/new.txt' }),
+    error => error.code === 'symlink-not-supported',
+    '不得通过符号链接目录删除文件',
+  )
+}
+
+// ------------------------------------------------------------ 重命名
+
+await fs.writeFile(path.join(workspacePath, 'rename-me.txt'), 'keep me\n', 'utf8')
+const renamedFile = await service.renameEntry({ workspaceId: 'ws-a', relativePath: 'rename-me.txt', newName: 'renamed.txt' })
+assert.equal(renamedFile.newPath, 'renamed.txt')
+assert.equal(renamedFile.kind, 'file')
+assert.equal(await fs.readFile(path.join(workspacePath, 'renamed.txt'), 'utf8'), 'keep me\n')
+await assert.rejects(fs.stat(path.join(workspacePath, 'rename-me.txt')))
+assert.deepEqual(indexCalls.at(-1), ['renamePath', 'ws-a', 'rename-me.txt', 'renamed.txt'])
+
+const renamedFolder = await service.renameEntry({ workspaceId: 'ws-a', relativePath: 'folder', newName: '重命名目录' })
+assert.equal(renamedFolder.newPath, '重命名目录')
+assert.equal(renamedFolder.kind, 'folder')
+assert.equal(await fs.readFile(path.join(workspacePath, '重命名目录', 'nested', 'deep.txt'), 'utf8'), 'deep\n')
+assert.deepEqual(indexCalls.at(-1), ['renamePath', 'ws-a', 'folder', '重命名目录'])
+await assert.rejects(fs.stat(path.join(workspacePath, 'folder')))
+
+await assert.rejects(
+  service.renameEntry({ workspaceId: 'ws-a', relativePath: 'renamed.txt', newName: 'existing.txt' }),
+  error => error.code === 'already-exists',
+)
+await assert.rejects(
+  service.renameEntry({ workspaceId: 'ws-a', relativePath: 'renamed.txt', newName: 'bad?name' }),
+  error => error.code === 'invalid-name',
+)
+await assert.rejects(
+  service.renameEntry({ workspaceId: 'ws-a', relativePath: '', newName: 'x' }),
+  error => error.code === 'path-required' || error.code === 'invalid-path',
+)
+
+// ------------------------------------------------------------ 回收站与永久删除
+
+const prepFolder = await service.prepareDelete({ workspaceId: 'ws-a', relativePath: '重命名目录' })
+assert.equal(prepFolder.kind, 'folder')
+assert.equal(prepFolder.nonEmpty, true)
+assert.equal(prepFolder.trashSupported, true)
+const deletedFolder = await service.deleteEntry({ workspaceId: 'ws-a', relativePath: '重命名目录' })
+assert.equal(deletedFolder.via, 'trash')
+assert.equal(trashed.length, 1)
+assert.deepEqual(indexCalls.at(-1), ['removePath', 'ws-a', '重命名目录'])
+await assert.rejects(fs.stat(path.join(workspacePath, '重命名目录')))
+
+const prepFile = await service.prepareDelete({ workspaceId: 'ws-a', relativePath: 'renamed.txt' })
+assert.equal(prepFile.kind, 'file')
+assert.equal(prepFile.nonEmpty, false)
+const deletedFile = await service.deleteEntry({ workspaceId: 'ws-a', relativePath: 'renamed.txt' })
+assert.equal(deletedFile.via, 'trash')
+await assert.rejects(fs.stat(path.join(workspacePath, 'renamed.txt')))
+await assert.rejects(
+  service.deleteEntry({ workspaceId: 'ws-a', relativePath: '' }),
+  error => error.code === 'path-required' || error.code === 'invalid-path',
+)
+
+const permanentPath = path.join(workspacePath, 'permanent.txt')
+await fs.writeFile(permanentPath, 'remove forever\n', 'utf8')
+const permanentService = createFileOpsService(ctx, { indexService, electronShell: null, trashItem: null })
+const prepPermanent = await permanentService.prepareDelete({ workspaceId: 'ws-a', relativePath: 'permanent.txt' })
+assert.equal(prepPermanent.trashSupported, false, '无回收站能力时必须提前告知客户端')
+await assert.rejects(
+  permanentService.deleteEntry({ workspaceId: 'ws-a', relativePath: 'permanent.txt' }),
+  error => error.code === 'permanent-confirmation-required',
+)
+assert.equal(await fs.readFile(permanentPath, 'utf8'), 'remove forever\n')
+const permanentResult = await permanentService.deleteEntry({
+  workspaceId: 'ws-a',
+  relativePath: 'permanent.txt',
+  confirmPermanent: true,
+})
+assert.equal(permanentResult.via, 'permanent')
+await assert.rejects(fs.stat(permanentPath))
+
+// ------------------------------------------------------------ 文件管理器显示
+
+const openRequests = []
+const desktopService = {
+  canOpen: () => true,
+  async open(request) {
+    openRequests.push(request)
+    return { opened: true }
+  },
+}
+const revealService = createFileOpsService(ctx, { indexService, desktopService, electronShell: null })
+await revealService.reveal({ workspaceId: 'ws-a', relativePath: 'src/index.js' })
+assert.equal(openRequests.at(-1).action, 'reveal')
+assert.equal(openRequests.at(-1).path, path.join(await fs.realpath(workspacePath), 'src', 'index.js'))
+await revealService.reveal({ workspaceId: 'ws-a', relativePath: '' })
+assert.equal(openRequests.at(-1).action, undefined)
+assert.equal(openRequests.at(-1).path, await fs.realpath(workspacePath))
+await revealService.reveal({ workspaceId: 'ws-a', relativePath: 'docs' })
+assert.equal(openRequests.at(-1).action, undefined)
+assert.equal(openRequests.at(-1).path, path.join(await fs.realpath(workspacePath), 'docs'))
+
+const shellCalls = []
+const shellFallback = createFileOpsService(ctx, {
+  indexService,
+  desktopService: null,
+  electronShell: {
+    showItemInFolder(target) { shellCalls.push(['show', target]) },
+    async openPath(target) { shellCalls.push(['open', target]); return '' },
+  },
+})
+await shellFallback.reveal({ workspaceId: 'ws-a', relativePath: 'src/index.js' })
+assert.equal(shellCalls.at(-1)[0], 'show')
+await shellFallback.reveal({ workspaceId: 'ws-a', relativePath: 'docs' })
+assert.equal(shellCalls.at(-1)[0], 'open')
+
+const explorer = explorerTarget('D:\\My Folder 中文\\a, b=c.txt')
+assert.ok(explorer.startsWith('file:///D:/My%20Folder%20中文/'))
+assert.ok(explorer.includes('%2C') && explorer.includes('%3D'), 'Explorer 目标应转义逗号与等号')
+
+// ------------------------------------------------------------ 外部编辑器
+
+const fakeEditor = path.join(fixtureRoot, 'My Editor.exe')
+await fs.writeFile(fakeEditor, '', 'utf8')
+const editorService = createFileOpsService(ctx, {
+  indexService,
+  electronShell: null,
+  launchEditor: async payload => {
+    launched = payload
+    return { ok: true }
+  },
+})
+const editorResult = await editorService.openExternal({
+  workspaceId: 'ws-a',
+  relativePath: 'src/index.js',
+  editorPath: fakeEditor,
+})
+assert.equal(editorResult.editor, 'My Editor')
+assert.equal(launched.executable, await fs.realpath(fakeEditor))
+assert.equal(launched.file, await fs.realpath(path.join(workspacePath, 'src', 'index.js')))
+await assert.rejects(
+  editorService.openExternal({ workspaceId: 'ws-a', relativePath: 'src/index.js', editorPath: path.join(fixtureRoot, 'missing.exe') }),
+  error => error.code === 'editor-not-found',
+)
+if (process.platform === 'win32') {
+  const cmdPath = path.join(fixtureRoot, 'code.cmd')
+  await fs.writeFile(cmdPath, '@echo off\r\n', 'utf8')
+  await assert.rejects(validateEditorExecutable(cmdPath, { platform: 'win32' }), error => error.code === 'editor-invalid')
+  await assert.rejects(
+    editorService.openExternal({ workspaceId: 'ws-a', relativePath: 'docs', editorPath: fakeEditor }),
+    error => error.code === 'not-a-file',
+  )
+
+  const fakeLocal = path.join(fixtureRoot, 'localappdata')
+  const vsCodeDir = path.join(fakeLocal, 'Programs', 'Microsoft VS Code')
+  await fs.mkdir(vsCodeDir, { recursive: true })
+  await fs.writeFile(path.join(vsCodeDir, 'Code.exe'), '', 'utf8')
+  const detected = await detectExternalEditors({
+    platform: 'win32',
+    env: { LOCALAPPDATA: fakeLocal, ProgramFiles: '', 'ProgramFiles(x86)': '' },
+    fsImpl: fs,
+  })
+  assert.ok(detected.some(editor => editor.id === 'vscode'), '应探测到常见安装目录中的 Code.exe')
+  launched = null
+  const autoService = createFileOpsService(ctx, {
+    indexService,
+    platform: 'win32',
+    env: { LOCALAPPDATA: fakeLocal, ProgramFiles: '', 'ProgramFiles(x86)': '', PATH: '' },
+    electronShell: null,
+    launchEditor: async payload => { launched = payload; return { ok: true } },
+  })
+  const autoResult = await autoService.openExternal({ workspaceId: 'ws-a', relativePath: 'src/index.js' })
+  assert.equal(autoResult.editor, 'Visual Studio Code')
+  assert.equal(launched.executable, await fs.realpath(path.join(vsCodeDir, 'Code.exe')))
+  const info = await autoService.externalEditorInfo({ editorPath: '' })
+  assert.ok(info.detected.some(editor => editor.id === 'vscode'))
+  assert.equal(info.manual.valid, true)
+}
+
+// ------------------------------------------------------------ HTTP 动作映射
+
+function makeRequest(action, payload) {
+  const text = JSON.stringify(payload)
+  return {
+    method: 'POST',
+    url: `/dsh-codekit/api/${action}`,
+    async *[Symbol.asyncIterator]() { yield Buffer.from(text, 'utf8') },
+  }
+}
+
+function makeResponse() {
+  const state = { status: null, body: '' }
+  return {
+    state,
+    writeHead(status) { state.status = status },
+    end(body) { state.body = body ?? '' },
+  }
+}
+
+const calls = []
+const api = createApiHandler({
+  service: {},
+  apiPath: '/dsh-codekit/api',
+  fileOps: {
+    async createEntry(input) { calls.push(['createEntry', input]); return { relativePath: 'x.txt' } },
+    async reveal(input) { calls.push(['reveal', input]); return { ok: true } },
+    async externalEditorInfo(input) { calls.push(['externalEditorInfo', input]); return { detected: [] } },
+  },
+})
+{
+  const response = makeResponse()
+  await api(makeRequest('createEntry', { workspaceId: 'ws-a', parentPath: '', name: 'x.txt', kind: 'file' }), response)
+  assert.equal(response.state.status, 200)
+  assert.equal(JSON.parse(response.state.body).value.relativePath, 'x.txt')
+  assert.equal(calls[0][0], 'createEntry')
+}
+{
+  const response = makeResponse()
+  await api(makeRequest('revealPath', { workspaceId: 'ws-a', relativePath: '' }), response)
+  assert.equal(response.state.status, 200)
+  assert.equal(calls.at(-1)[0], 'reveal')
+}
+{
+  const response = makeResponse()
+  await api(makeRequest('externalEditorInfo', {}), response)
+  assert.equal(response.state.status, 200)
+  assert.equal(calls.at(-1)[0], 'externalEditorInfo')
+}
+{
+  const missing = createApiHandler({ service: {}, apiPath: '/dsh-codekit/api' })
+  const response = makeResponse()
+  await missing(makeRequest('renameEntry', {}), response)
+  assert.equal(response.state.status, 503)
+  assert.equal(JSON.parse(response.state.body).error.code, 'file-ops-unavailable')
+}
+
+// 与真实路径索引服务联动：新建、重命名、删除只更新对应条目，不重建整个索引。
+{
+  const realIndex = createPathIndexService(ctx, {
+    cachePath: path.join(fixtureRoot, 'integrated-index.json'),
+    toolCandidates: [],
+  })
+  const indexedOps = createFileOpsService(ctx, {
+    indexService: realIndex,
+    electronShell: null,
+    trashItem: async target => { await fs.rm(target, { recursive: true, force: false }) },
+  })
+  await realIndex.refresh()
+  const before = await realIndex.getSnapshot()
+  await indexedOps.createEntry({ workspaceId: 'ws-a', parentPath: 'src', name: 'indexed-new.txt', kind: 'file' })
+  const afterCreate = await realIndex.getSnapshot()
+  assert.ok(afterCreate.files.some(entry => entry.workspaceId === 'ws-a' && entry.relativePath === 'src/indexed-new.txt'))
+  assert.equal(afterCreate.revision, before.revision + 1)
+  await indexedOps.renameEntry({ workspaceId: 'ws-a', relativePath: 'src/indexed-new.txt', newName: 'indexed-renamed.txt' })
+  const afterRename = await realIndex.getSnapshot()
+  assert.equal(afterRename.files.some(entry => entry.relativePath === 'src/indexed-new.txt'), false)
+  assert.ok(afterRename.files.some(entry => entry.relativePath === 'src/indexed-renamed.txt'))
+  await indexedOps.deleteEntry({ workspaceId: 'ws-a', relativePath: 'src/indexed-renamed.txt' })
+  const afterDelete = await realIndex.getSnapshot()
+  assert.equal(afterDelete.files.some(entry => entry.relativePath === 'src/indexed-renamed.txt'), false)
+  realIndex.dispose()
+}
+
+console.log('file-ops: 全部断言通过')
