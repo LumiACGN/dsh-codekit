@@ -207,6 +207,7 @@ export function createTreeService(ctx, options = {}) {
       allowRoot: false,
       rejectSymlinks: true,
     })
+    if (!resolved.stats.isFile()) throw new CodekitError('只能打开文件', 'not-a-file', 400)
     let handle
     try {
       handle = await fsImpl.open(resolved.real, 'r')
@@ -278,6 +279,7 @@ export function createTreeService(ctx, options = {}) {
     if (buffer.length > maxFileBytes) {
       throw new CodekitError('保存内容超过允许的文件大小上限', 'file-too-large', 413)
     }
+    if (!resolved.stats.isFile()) throw new CodekitError('只能保存到普通文件', 'not-a-file', 400)
     let handle
     try {
       handle = await fsImpl.open(resolved.real, 'r+')
