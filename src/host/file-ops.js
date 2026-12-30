@@ -4,9 +4,9 @@
  * - 创建/重命名/删除全部限制在工作区真实根目录内，拒绝符号链接与工作区根本身；
  * - 删除优先交给 Electron `shell.trashItem` 进入系统回收站，环境不支持时要求
  *   客户端显式确认永久删除后才 `rm`；
- * - 新建/重命名/删除后由调用方做单目录刷新，本服务只增量同步路径索引；
- * - 文件管理器显示优先走 DSH `desktopFiles`，外部编辑器通过真实可执行文件启动，
- *   不从 shell 执行 `.cmd` 启动器，也不把所有外部编辑器启动失败混为一类。
+ * - 文件管理器显示优先走 DSH `desktopFiles` 服务；
+ * - 外部编辑器仅允许枚举白名单（auto / vscode / cursor / vscode-insiders / configured / system），
+ *   绝不接受 HTTP 请求体传入任意可执行文件路径，防止命令执行与路径探测。
  */
 
 import { spawn } from 'node:child_process'
@@ -15,8 +15,15 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-import { CodekitError, normalizeRelativePath } from './tree.js'
+import {
+  CodekitError,
+  isInsideRoot,
+  mapFileSystemError,
+  resolveWorkspaceTarget,
+} from './fs-utils.js'
 import { listRegisteredWorkspaces } from './workspaces.js'
+
+export { isInsideRoot }
 
 const INVALID_SEGMENT_CHARS = /[<>:"/\\|?*\u0000-\u001f]/u
 const RESERVED_WINDOWS_NAMES = new Set([
@@ -38,14 +45,6 @@ const EDITOR_DEFINITIONS = [
     darwin: '/Applications/Visual Studio Code.app/Contents/MacOS/Electron',
   },
   {
-    id: 'vscode-insiders',
-    label: 'Visual Studio Code Insiders',
-    product: 'Microsoft VS Code Insiders',
-    exe: 'Code - Insiders.exe',
-    launcher: 'code-insiders',
-    darwin: '/Applications/Visual Studio Code - Insiders.app/Contents/MacOS/Electron',
-  },
-  {
     id: 'cursor',
     label: 'Cursor',
     product: 'Cursor',
@@ -53,10 +52,29 @@ const EDITOR_DEFINITIONS = [
     launcher: 'cursor',
     darwin: '/Applications/Cursor.app/Contents/MacOS/Cursor',
   },
+  {
+    id: 'vscode-insiders',
+    label: 'Visual Studio Code Insiders',
+    product: 'Microsoft VS Code Insiders',
+    exe: 'Code - Insiders.exe',
+    launcher: 'code-insiders',
+    darwin: '/Applications/Visual Studio Code - Insiders.app/Contents/MacOS/Electron',
+  },
 ]
 
+const EDITOR_BY_ID = new Map(EDITOR_DEFINITIONS.map(item => [item.id, item]))
+export const EDITOR_PREFERENCES = Object.freeze([
+  'auto',
+  'vscode',
+  'cursor',
+  'vscode-insiders',
+  'configured',
+  'system',
+])
+const EDITOR_PREFERENCE_SET = new Set(EDITOR_PREFERENCES)
+
 /**
- * 校验单个文件/目录名；采用 Windows 严格规则（跨平台一致，避免插件换平台后失效）。
+ * 校验单个文件/目录名；采用 Windows 严格规则（跨平台一致，避免换平台后失效）。
  * @param {unknown} input 名称。
  * @returns {string} 通过校验的原名。
  */
@@ -96,8 +114,7 @@ export function validateCreateRelativePath(input, kind) {
   if (segments.some(segment => segment.length === 0)) {
     throw new CodekitError('路径不能以 / 开头或结尾，也不能包含空目录名', 'invalid-name', 400)
   }
-  const checked = segments.map(segment => validateEntrySegment(segment))
-  return checked.join('/')
+  return segments.map(segment => validateEntrySegment(segment)).join('/')
 }
 
 /** 校验重命名的新名称（必须是单个名称）。 */
@@ -108,15 +125,6 @@ export function validateRenameName(input) {
     throw new CodekitError('重命名只能修改当前目录中的名称，不能包含路径分隔符', 'invalid-name', 400)
   }
   return validateEntrySegment(value)
-}
-
-/** 判断目标路径是否位于根目录内（Windows 下忽略大小写）。 */
-export function isInsideRoot(root, target, platform = process.platform) {
-  const caseInsensitive = platform === 'win32'
-  const from = caseInsensitive ? root.toLowerCase() : root
-  const to = caseInsensitive ? target.toLowerCase() : target
-  const rel = path.relative(from, to)
-  return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel))
 }
 
 /**
@@ -143,20 +151,18 @@ export function guestEnvironment(env = process.env) {
   return clean
 }
 
-function mapFileSystemError(error) {
-  if (error instanceof CodekitError) return error
-  const code = typeof error === 'object' && error !== null ? error.code : undefined
-  if (code === 'EEXIST') return new CodekitError('已存在同名文件或文件夹', 'already-exists', 409)
-  if (code === 'ENOENT') return new CodekitError('文件或目录不存在', 'path-not-found', 404)
-  if (code === 'EACCES' || code === 'EPERM') return new CodekitError('没有权限执行该操作', 'permission-denied', 403)
-  if (code === 'ENOTDIR' || code === 'EISDIR') return new CodekitError('目标类型不符合预期', 'invalid-path', 400)
-  if (code === 'ENOTEMPTY') return new CodekitError('文件夹不是空的', 'not-empty', 409)
-  if (code === 'EBUSY') return new CodekitError('文件正在被其他程序使用', 'file-busy', 409)
-  return error
-}
-
 function normalizeEditorInput(value) {
   return typeof value === 'string' ? value.trim() : ''
+}
+
+function rejectClientEditorPath(input) {
+  if (typeof input?.editorPath === 'string' && input.editorPath.trim().length > 0) {
+    throw new CodekitError(
+      '不允许通过接口指定任意可执行文件路径，请在插件配置中设置或选择预设编辑器',
+      'editor-path-not-allowed',
+      400,
+    )
+  }
 }
 
 async function isExecutableFile(candidate, fsImpl = fs) {
@@ -224,18 +230,14 @@ async function resolveKnownEditor(info, options = {}) {
   }
   const shim = await findOnPath(info.launcher, env, platform, fsImpl)
   if (shim === null) return null
-  if (platform !== 'win32') {
-    return fsImpl.realpath(shim).catch(() => shim)
-  }
+  if (platform !== 'win32') return fsImpl.realpath(shim).catch(() => shim)
   if (shim.toLowerCase().endsWith('.exe')) return shim
-  // Windows 的 code.cmd / cursor.cmd 只是启动器脚本：只接受真实 GUI exe，且校验文件存在。
+  // Windows 的 code.cmd / cursor.cmd 只是启动器脚本：只解析真实 GUI exe。
   return executableNearShim(shim, info.exe, fsImpl)
 }
 
 /**
- * 自动探测本机常见编辑器（VS Code / Insiders / Cursor）。
- * 支持非默认安装目录通过手动设置路径覆盖；PATH 只用于解析真实 GUI exe，
- * Windows 上不会直接启动 `.cmd` 脚本。
+ * 自动探测本机常见白名单编辑器（VS Code / Cursor / VS Code Insiders）。
  * @param {{ platform?: string, env?: Record<string, string | undefined>, fsImpl?: typeof fs }} [options] 选项。
  * @returns {Promise<Array<{ id: string, label: string, executable: string }>>} 已探测到的编辑器。
  */
@@ -249,9 +251,8 @@ export async function detectExternalEditors(options = {}) {
 }
 
 /**
- * 校验手动指定的编辑器可执行文件：真实文件、可执行，Windows 只接受真实 `.exe`，
- * 不使用 shell 或脚本启动器。
- * @param {string} input 用户填写的路径。
+ * 校验宿主配置中指定的编辑器可执行文件：真实文件、可执行，Windows 只接受真实 `.exe`。
+ * @param {string} input 宿主配置路径。
  * @param {{ platform?: string, fsImpl?: typeof fs }} [options] 选项。
  * @returns {Promise<string>} 解析后的真实可执行路径。
  */
@@ -281,22 +282,18 @@ export async function validateEditorExecutable(input, options = {}) {
   return real
 }
 
+function assertSafeExplorerPath(windowsPath) {
+  const normalized = path.win32.resolve(windowsPath)
+  if (normalized.includes('"') || normalized.includes('\r') || normalized.includes('\n')) {
+    throw new CodekitError('路径包含不允许的字符', 'invalid-path', 400)
+  }
+  return normalized
+}
+
 /**
  * 创建文件操作服务。
  * @param {any} ctx Host 上下文。
- * @param {{
- *   indexService?: object | null,
- *   externalEditorPath?: string,
- *   fsImpl?: typeof fs,
- *   platform?: string,
- *   env?: Record<string, string | undefined>,
- *   spawnImpl?: typeof spawn,
- *   desktopService?: object | null,
- *   electronShell?: object | null,
- *   trashItem?: Function | null,
- *   launchEditor?: Function | null,
- *   launchWaitMs?: number,
- * }} [options] 选项。
+ * @param {object} [options] 选项。
  * @returns {object} 文件操作服务。
  */
 export function createFileOpsService(ctx, options = {}) {
@@ -311,7 +308,7 @@ export function createFileOpsService(ctx, options = {}) {
     : 1200
   const trashOverride = options.trashItem ?? null
   const launchEditorOverride = options.launchEditor ?? null
-  let desktopOverride = options.desktopService ?? null
+  const desktopOverride = options.desktopService ?? null
   let shellPromise = null
   let detectionPromise = null
 
@@ -324,6 +321,16 @@ export function createFileOpsService(ctx, options = {}) {
       // 宿主没有提供官方桌面服务时走本地降级。
     }
     return null
+  }
+
+  function desktopServiceAvailable() {
+    const desktop = desktopService()
+    if (desktop === null) return false
+    try {
+      return typeof desktop.canOpen !== 'function' || desktop.canOpen() !== false
+    } catch {
+      return false
+    }
   }
 
   async function electronShell() {
@@ -357,10 +364,6 @@ export function createFileOpsService(ctx, options = {}) {
     return shell !== null && typeof shell?.trashItem === 'function'
   }
 
-  /**
-   * 启动桌面程序；等待短暂窗口以捕获错误或立即退出。explorer 的“交接后退出码 1”
-   * 由 ignoreExitCode 明确忽略。
-   */
   function launch(command, args, launchOptions = {}) {
     return new Promise(resolve => {
       let settled = false
@@ -394,18 +397,13 @@ export function createFileOpsService(ctx, options = {}) {
       child.stderr?.on?.('data', chunk => { stderr += String(chunk) })
       child.on?.('error', error => finish({ ok: false, reason: error.message }))
       child.on?.('exit', code => {
-        if (launchOptions.ignoreExitCode === true) {
-          finish({ ok: true })
-          return
-        }
-        if (code === 0 || code === null) {
+        if (launchOptions.ignoreExitCode === true || code === 0 || code === null) {
           finish({ ok: true })
           return
         }
         finish({ ok: false, reason: (stderr.trim() === '' ? `退出码 ${code}` : stderr.trim()).slice(0, 300) })
       })
       timer = setTimeout(() => finish({ ok: true }), launchOptions.waitMs ?? launchWaitMs)
-      timer.unref?.()
     })
   }
 
@@ -427,77 +425,35 @@ export function createFileOpsService(ctx, options = {}) {
     }
   }
 
-  async function assertNoSymlinkTrail(root, normalized) {
-    if (normalized === '') return
-    let current = root
-    for (const segment of normalized.split('/')) {
-      current = path.join(current, segment)
-      let stats
-      try {
-        stats = await fsImpl.lstat(current)
-      } catch (error) {
-        throw mapFileSystemError(error)
-      }
-      if (stats.isSymbolicLink()) throw new CodekitError('不支持操作符号链接', 'symlink-not-supported', 400)
-    }
-  }
-
   async function existingTarget(workspaceId, relativePath, allowRoot) {
     const workspace = workspaceById(workspaceId)
-    const normalized = normalizeRelativePath(relativePath, allowRoot)
     const root = await workspaceRoot(workspace)
-    const absolute = path.resolve(root, ...(normalized === '' ? [] : normalized.split('/')))
-    if (!isInsideRoot(root, absolute, platform)) {
-      throw new CodekitError('路径超出工作区范围', 'path-outside-workspace', 403)
-    }
-    await assertNoSymlinkTrail(root, normalized)
-    let stats
-    try {
-      stats = await fsImpl.lstat(absolute)
-    } catch (error) {
-      throw mapFileSystemError(error)
-    }
-    if (stats.isSymbolicLink()) throw new CodekitError('不支持操作符号链接', 'symlink-not-supported', 400)
-    let real
-    try {
-      real = await fsImpl.realpath(absolute)
-    } catch (error) {
-      throw mapFileSystemError(error)
-    }
-    if (!isInsideRoot(root, real, platform)) {
-      throw new CodekitError('路径超出工作区范围', 'path-outside-workspace', 403)
-    }
+    const resolved = await resolveWorkspaceTarget(fsImpl, root, relativePath, {
+      allowRoot,
+      rejectSymlinks: true,
+      platform,
+    })
     return {
       workspace,
       root,
-      relativePath: normalized,
-      absolute,
-      real,
-      kind: stats.isDirectory() ? 'folder' : (stats.isFile() ? 'file' : 'other'),
+      relativePath: resolved.normalized,
+      absolute: resolved.absolute,
+      real: resolved.real,
+      kind: resolved.stats.isDirectory() ? 'folder' : (resolved.stats.isFile() ? 'file' : 'other'),
     }
   }
 
   async function existingParent(workspaceId, parentPath) {
     const workspace = workspaceById(workspaceId)
-    const normalized = normalizeRelativePath(parentPath, true)
     const root = await workspaceRoot(workspace)
-    const absolute = path.resolve(root, ...(normalized === '' ? [] : normalized.split('/')))
-    if (!isInsideRoot(root, absolute, platform)) {
-      throw new CodekitError('路径超出工作区范围', 'path-outside-workspace', 403)
-    }
-    await assertNoSymlinkTrail(root, normalized)
-    let real
-    try {
-      real = await fsImpl.realpath(absolute)
-    } catch (error) {
-      throw mapFileSystemError(error)
-    }
-    if (!isInsideRoot(root, real, platform)) {
-      throw new CodekitError('路径超出工作区范围', 'path-outside-workspace', 403)
-    }
-    const stats = await fsImpl.stat(real)
+    const resolved = await resolveWorkspaceTarget(fsImpl, root, parentPath, {
+      allowRoot: true,
+      rejectSymlinks: true,
+      platform,
+    })
+    const stats = await fsImpl.stat(resolved.real)
     if (!stats.isDirectory()) throw new CodekitError('目标不是文件夹', 'not-a-directory', 400)
-    return { workspace, root, relativePath: normalized, absolute: real }
+    return { workspace, root, relativePath: resolved.normalized, absolute: resolved.real }
   }
 
   async function syncIndex(method, args) {
@@ -599,9 +555,11 @@ export function createFileOpsService(ctx, options = {}) {
     }
     if (existing !== null) {
       const sourceStats = await fsImpl.lstat(source.real)
-      const sameFile = existing.dev === sourceStats.dev && existing.ino === sourceStats.ino
-      if (!sameFile) throw new CodekitError('已存在同名文件或文件夹', 'already-exists', 409)
-      // Windows 大小写-only 重命名：通过同目录临时名避免目标被当成已存在。
+      // 仅在“同目录、仅大小写变化且指向同一 inode”时走临时名重命名，避免误把硬链接覆盖掉。
+      const isCaseOnlyRename = oldName.toLowerCase() === newName.toLowerCase()
+        && existing.dev === sourceStats.dev
+        && existing.ino === sourceStats.ino
+      if (!isCaseOnlyRename) throw new CodekitError('已存在同名文件或文件夹', 'already-exists', 409)
       const temporary = path.join(directory, `.dsh-codekit-rename-${process.pid}-${Date.now()}`)
       try {
         await fsImpl.rename(source.real, temporary)
@@ -712,12 +670,41 @@ export function createFileOpsService(ctx, options = {}) {
     if (result?.opened === false) throw new Error('系统拒绝了打开请求')
   }
 
+  async function openWithSystem(absolutePath) {
+    const desktop = desktopService()
+    if (desktop !== null && desktopServiceAvailable()) {
+      try {
+        const result = await desktop.open({ path: absolutePath })
+        if (result?.opened !== false) return { ok: true, via: 'desktop' }
+      } catch {
+        // 官方服务失败后继续本地降级。
+      }
+    }
+    const shell = await electronShell()
+    if (shell !== null && typeof shell?.openPath === 'function') {
+      const failure = await shell.openPath(absolutePath).catch(() => 'shell 调用失败')
+      if (failure === '') return { ok: true, via: 'electron' }
+    }
+    if (platform === 'win32') {
+      const normalized = assertSafeExplorerPath(absolutePath)
+      const started = await launch('explorer.exe', [explorerTarget(normalized)], { hide: false, ignoreExitCode: true })
+      if (started.ok) return { ok: true, via: 'explorer' }
+      return { ok: false, reason: started.reason ?? '未知原因' }
+    }
+    if (platform === 'darwin') {
+      const started = await launch('open', [absolutePath])
+      return started.ok ? { ok: true, via: 'open' } : { ok: false, reason: started.reason ?? '未知原因' }
+    }
+    const started = await launch('xdg-open', [absolutePath])
+    return started.ok ? { ok: true, via: 'xdg-open' } : { ok: false, reason: started.reason ?? '未知原因' }
+  }
+
   async function reveal(input = {}) {
     const target = await existingTarget(input.workspaceId, input.relativePath, true)
     const isDirectory = target.kind === 'folder'
     if (!isDirectory && target.kind !== 'file') throw new CodekitError('目标不是文件或文件夹', 'invalid-path', 400)
     const desktop = desktopService()
-    if (desktop !== null && (typeof desktop.canOpen !== 'function' || desktop.canOpen() !== false)) {
+    if (desktop !== null && desktopServiceAvailable()) {
       try {
         await revealTarget(desktop, target, isDirectory)
         return { ok: true, via: 'desktop', absolutePath: target.absolute, kind: target.kind }
@@ -732,8 +719,8 @@ export function createFileOpsService(ctx, options = {}) {
         if (failure === '') return { ok: true, via: 'electron', absolutePath: target.absolute, kind: target.kind }
       }
       if (platform === 'win32') {
-        const normalized = path.win32.resolve(target.absolute)
-        const started = await launch('explorer.exe', [normalized], { hide: false, ignoreExitCode: true })
+        const normalized = assertSafeExplorerPath(target.absolute)
+        const started = await launch('explorer.exe', [explorerTarget(normalized)], { hide: false, ignoreExitCode: true })
         if (started.ok) return { ok: true, via: 'explorer', absolutePath: target.absolute, kind: target.kind }
         throw new CodekitError(`无法打开文件资源管理器：${started.reason ?? '未知原因'}`, 'reveal-failed', 502)
       }
@@ -751,11 +738,7 @@ export function createFileOpsService(ctx, options = {}) {
       return { ok: true, via: 'electron', absolutePath: target.absolute, kind: target.kind }
     }
     if (platform === 'win32') {
-      const normalized = path.win32.resolve(target.absolute)
-      if (normalized.includes('"') || normalized.includes('\r') || normalized.includes('\n')) {
-        throw new CodekitError('路径包含不允许的字符', 'invalid-path', 400)
-      }
-      // /select, 与目标分成两个参数；目标用 file URI，正确处理空格、中文、逗号与等号。
+      const normalized = assertSafeExplorerPath(target.absolute)
       const started = await launch('explorer.exe', ['/select,', explorerTarget(normalized)], { hide: false, ignoreExitCode: true })
       if (started.ok) return { ok: true, via: 'explorer', absolutePath: target.absolute, kind: target.kind }
       throw new CodekitError(`无法在文件管理器中定位：${started.reason ?? '未知原因'}`, 'reveal-failed', 502)
@@ -777,27 +760,44 @@ export function createFileOpsService(ctx, options = {}) {
     return detectionPromise
   }
 
-  async function validateConfiguredPath(value) {
-    const text = normalizeEditorInput(value)
-    if (text.length === 0) return { path: '', valid: true, error: null, resolved: null }
+  async function validateHostConfiguredEditor() {
+    if (configuredEditorPath.length === 0) {
+      return { configured: false, valid: true, error: null, label: null, resolved: null }
+    }
     try {
-      const resolved = await validateEditorExecutable(text, { platform, fsImpl })
-      return { path: text, valid: true, error: null, resolved }
+      const resolved = await validateEditorExecutable(configuredEditorPath, { platform, fsImpl })
+      return {
+        configured: true,
+        valid: true,
+        error: null,
+        label: path.basename(resolved, path.extname(resolved)),
+        resolved,
+      }
     } catch (error) {
-      return { path: text, valid: false, error: error instanceof Error ? error.message : String(error), resolved: null }
+      return {
+        configured: true,
+        valid: false,
+        error: error instanceof Error ? error.message : String(error),
+        label: null,
+        resolved: null,
+      }
     }
   }
 
   async function externalEditorInfo(input = {}) {
+    rejectClientEditorPath(input)
     const detected = await detectEditors()
-    const manual = await validateConfiguredPath(input.editorPath)
-    const config = await validateConfiguredPath(configuredEditorPath)
+    const config = await validateHostConfiguredEditor()
     return {
       platform,
-      configPath: configuredEditorPath,
-      config,
-      manual,
+      desktopService: desktopServiceAvailable(),
       detected,
+      config: {
+        configured: config.configured,
+        valid: config.valid,
+        error: config.error,
+        label: config.label,
+      },
     }
   }
 
@@ -816,26 +816,64 @@ export function createFileOpsService(ctx, options = {}) {
   }
 
   async function openExternal(input = {}) {
+    rejectClientEditorPath(input)
     const target = await existingTarget(input.workspaceId, input.relativePath, false)
     if (target.kind !== 'file') throw new CodekitError('只能使用外部编辑器打开文件', 'not-a-file', 400)
-    const requested = normalizeEditorInput(input.editorPath)
-    if (requested.length > 0) {
-      const executable = await validateEditorExecutable(requested, { platform, fsImpl })
-      await launchEditor(executable, target.real, path.basename(executable))
-      return { editor: path.basename(executable, path.extname(executable)), executable, path: target.relativePath }
+    const rawPreference = input.preference === undefined || input.preference === null || input.preference === ''
+      ? 'auto'
+      : String(input.preference).trim()
+    if (!EDITOR_PREFERENCE_SET.has(rawPreference)) {
+      throw new CodekitError(`不支持的外部编辑器偏好：${rawPreference}`, 'editor-invalid', 400)
     }
-    if (configuredEditorPath.length > 0) {
+    if (rawPreference === 'system') {
+      const opened = await openWithSystem(target.real)
+      if (!opened.ok) throw new CodekitError(`无法用系统默认程序打开文件：${opened.reason ?? '未知原因'}`, 'editor-launch-failed', 502)
+      return { editor: 'system', executable: null, path: target.relativePath }
+    }
+    if (rawPreference === 'configured') {
+      if (configuredEditorPath.length === 0) {
+        throw new CodekitError('插件配置中未设置 externalEditorPath', 'editor-not-found', 404)
+      }
       const executable = await validateEditorExecutable(configuredEditorPath, { platform, fsImpl })
-      await launchEditor(executable, target.real, path.basename(executable))
-      return { editor: path.basename(executable, path.extname(executable)), executable, path: target.relativePath }
+      const label = path.basename(executable, path.extname(executable))
+      await launchEditor(executable, target.real, label)
+      return { editor: label, executable, path: target.relativePath }
     }
     const detected = await detectEditors()
-    if (detected.length === 0) {
-      throw new CodekitError('未检测到可用外部编辑器，请在 CodeKit 设置中指定可执行文件路径', 'editor-not-found', 404)
+    if (rawPreference !== 'auto') {
+      const match = detected.find(editor => editor.id === rawPreference)
+      if (match === undefined) {
+        const info = EDITOR_BY_ID.get(rawPreference)
+        throw new CodekitError(
+          `未检测到 ${info?.label ?? rawPreference} 的可执行文件，请改选其他预设编辑器或系统默认程序`,
+          'editor-not-found',
+          404,
+        )
+      }
+      await launchEditor(match.executable, target.real, match.label)
+      return { editor: match.label, executable: match.executable, path: target.relativePath }
     }
-    const editor = detected[0]
-    await launchEditor(editor.executable, target.real, editor.label)
-    return { editor: editor.label, executable: editor.executable, path: target.relativePath }
+    // auto：优先宿主配置（若有效），再按探测列表顺序，最后退回系统默认程序。
+    if (configuredEditorPath.length > 0) {
+      const config = await validateHostConfiguredEditor()
+      if (config.valid && config.resolved !== null) {
+        await launchEditor(config.resolved, target.real, config.label ?? 'configured')
+        return { editor: config.label ?? 'configured', executable: config.resolved, path: target.relativePath }
+      }
+    }
+    for (const editor of detected) {
+      try {
+        await launchEditor(editor.executable, target.real, editor.label)
+        return { editor: editor.label, executable: editor.executable, path: target.relativePath }
+      } catch {
+        // auto 模式下继续尝试下一个已探测到的编辑器。
+      }
+    }
+    const opened = await openWithSystem(target.real)
+    if (!opened.ok) {
+      throw new CodekitError('未检测到可用外部编辑器，且无法使用系统默认程序打开该文件', 'editor-not-found', 404)
+    }
+    return { editor: 'system', executable: null, path: target.relativePath }
   }
 
   return {

@@ -24,7 +24,7 @@ const registrations = new Map()
 const fakeWindow = {
   __ModuleLoader__: {
     load(registration) {
-      const key = registration.chunk === undefined ? registration.id : `${registration.id}/${registration.chunk}`
+      const key = registration.chunk === undefined ? registration.id : `dsh-codekit/${registration.chunk}`
       registrations.set(key, registration)
     },
   },
@@ -39,12 +39,12 @@ for (const file of ['client.editor.js', ...languageChunks.map(name => `client.la
 assert.equal(registrations.size, 1 + languageChunks.length)
 const coreRegistration = registrations.get('dsh-codekit/client.editor.js')
 assert.ok(coreRegistration)
-assert.equal(coreRegistration.id, 'dsh-codekit')
+assert.equal(coreRegistration.id, '@lumiacgn/dsh-codekit')
 assert.equal(coreRegistration.deps, undefined)
 for (const name of languageChunks) {
   const registration = registrations.get(`dsh-codekit/client.lang.${name}.js`)
   assert.ok(registration, `应注册语言分片 ${name}`)
-  assert.equal(registration.id, 'dsh-codekit')
+  assert.equal(registration.id, '@lumiacgn/dsh-codekit')
   assert.deepEqual(registration.deps, ['./client.editor.js'], `${name} 应共享编辑器运行时`)
 }
 
@@ -74,10 +74,7 @@ assert.equal(typeof runtime.languageRouteForPath, 'function')
 assert.equal(typeof runtime.detectLineSeparator, 'function')
 assert.deepEqual(Object.keys(runtime.shared).sort(), [
   '@codemirror/autocomplete',
-  '@codemirror/commands',
   '@codemirror/language',
-  '@codemirror/lint',
-  '@codemirror/search',
   '@codemirror/state',
   '@codemirror/view',
   '@lezer/common',

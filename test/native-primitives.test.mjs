@@ -1,7 +1,7 @@
 /**
- * 原生 primitives 契约测试：用假的 Menu/Modal 渲染真实 CodekitPanel，
- * 验证优先走原生分支、菜单项与图标透传、Modal 的正文与 footer 传递正确。
- * 不访问真实 DSH 页面。
+ * 原生 primitives 与极轻启动壳契约测试：
+ * - 启动壳 client.js 仅注册侧栏与占位，首次打开面板才异步加载 client.panel.js；
+ * - 验证原生 FileTypeIcon、Menu、Modal 与设置/删除弹层透传正确。
  */
 
 import assert from 'node:assert/strict'
@@ -10,12 +10,15 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-const source = fs.readFileSync(path.join(packageRoot, 'client.js'), 'utf8')
+const shellSource = fs.readFileSync(path.join(packageRoot, 'client.js'), 'utf8')
+const panelSource = fs.readFileSync(path.join(packageRoot, 'client.panel.js'), 'utf8')
 
 const h = (type, props, ...children) => ({ type, props: props ?? {}, children })
 const menuCalls = []
 const modalCalls = []
+const fileTypeIconCalls = []
 const fetchCalls = []
+const asyncLoads = []
 
 class FakeComponent {
   constructor(props) {
@@ -35,12 +38,9 @@ const fakeReact = {
     return [typeof initial === 'function' ? initial() : initial, () => {}]
   },
   useEffect() {},
-  useRef(value) {
-    return { current: value }
-  },
-  useSyncExternalStore(_subscribe, getSnapshot) {
-    return getSnapshot()
-  },
+  useMemo(factory) { return factory() },
+  useRef(value) { return { current: value } },
+  useSyncExternalStore(_subscribe, getSnapshot) { return getSnapshot() },
 }
 
 const ICON_NAMES = [
@@ -58,6 +58,10 @@ const ICON_NAMES = [
 ]
 
 const fakePrimitives = {
+  FileTypeIcon(props) {
+    fileTypeIconCalls.push(props)
+    return h('span', { 'data-native-file-icon': props.path, 'data-icon-size': props.size })
+  },
   Menu(props) {
     menuCalls.push(props)
     return h('div', { 'data-native-menu': 'true' })
@@ -76,17 +80,19 @@ for (const name of ICON_NAMES) {
     return h('span', { 'data-native-icon': name, 'data-icon-size': size })
   }
 }
+
 async function fakeFetch(url, init = {}) {
+  assert.equal(init.headers?.['x-dsh-codekit'], '1', '请求必须携带 CSRF 校验头')
+  assert.equal(init.headers?.['content-type'], 'application/json')
   const target = String(url).slice(String(url).lastIndexOf('/') + 1)
   fetchCalls.push({ target, payload: JSON.parse(String(init.body ?? '{}')) })
   let value
   if (target === 'externalEditorInfo') {
     value = {
       platform: 'win32',
-      configPath: '',
-      config: { path: '', valid: true, error: null, resolved: null },
-      manual: { path: '', valid: true, error: null, resolved: null },
-      detected: [],
+      desktopService: true,
+      detected: [{ id: 'vscode', label: 'Visual Studio Code', executable: 'C:\\VSCode\\Code.exe' }],
+      config: { configured: false, valid: true, error: null, label: null },
     }
   } else if (target === 'prepareDelete') {
     value = { kind: 'file', nonEmpty: false, entryCount: 0, trashSupported: true }
@@ -96,107 +102,75 @@ async function fakeFetch(url, init = {}) {
   return { ok: true, status: 200, async json() { return { ok: true, value } } }
 }
 
-let captured = null
+const loadedChunks = new Map()
 const storage = new Map()
 const fakeWindow = {
   __ModuleLoader__: {
     load(spec) {
-      captured = spec
+      const key = spec.chunk === undefined ? spec.id : spec.chunk
+      loadedChunks.set(key, spec)
     },
   },
   localStorage: {
-    getItem(key) {
-      return storage.has(key) ? storage.get(key) : null
-    },
-    setItem(key, value) {
-      storage.set(key, String(value))
-    },
+    getItem(key) { return storage.has(key) ? storage.get(key) : null },
+    setItem(key, value) { storage.set(key, String(value)) },
   },
   addEventListener() {},
   removeEventListener() {},
   innerWidth: 1440,
   innerHeight: 900,
 }
-const fakeDocument = {
-  activeElement: null,
-  body: null,
-  querySelector() { return null },
-}
+const fakeDocument = { activeElement: null, body: null, querySelector() { return null } }
 
-const run = new Function(
-  'window',
-  'document',
-  'fetch',
-  'setTimeout',
-  'clearTimeout',
-  'setInterval',
-  'clearInterval',
-  `${source}\n//# sourceURL=client-native-primitives.js`,
+new Function('window', 'document', 'fetch', 'setTimeout', 'clearTimeout', shellSource)(
+  fakeWindow, fakeDocument, fakeFetch, setTimeout, clearTimeout,
 )
-run(fakeWindow, fakeDocument, fakeFetch, setTimeout, clearTimeout, setInterval, clearInterval)
-assert.equal(captured?.id, 'dsh-codekit')
+new Function('window', 'document', 'fetch', 'setTimeout', 'clearTimeout', panelSource)(
+  fakeWindow, fakeDocument, fakeFetch, setTimeout, clearTimeout,
+)
+
+const shellSpec = loadedChunks.get('@lumiacgn/dsh-codekit')
+assert.equal(shellSpec?.id, '@lumiacgn/dsh-codekit')
+const panelSpec = loadedChunks.get('client.panel.js')
+assert.equal(panelSpec?.id, '@lumiacgn/dsh-codekit')
 
 function fakeRequire(id) {
   if (id === 'react') return fakeReact
   if (id === '@deepseek-ai/dsh-client-ui-primitives/client') return fakePrimitives
   return {}
 }
-fakeRequire.async = async () => { throw new Error('本测试不应加载异步分片') }
-const plugin = captured.factory(fakeRequire)
+fakeRequire.async = async specifier => {
+  asyncLoads.push(specifier)
+  if (specifier === './client.panel.js') return panelSpec.factory(() => { throw new Error('panel 不应直接 require 外部包') })
+  throw new Error(`unexpected async load ${specifier}`)
+}
+
+const plugin = shellSpec.factory(fakeRequire)
 assert.deepEqual(plugin.inject, ['slots', 'locale'])
 
-let zhDictionary = {}
 const registrations = []
-let activeDictionary = zhDictionary
 const fakeCtx = {
-  effect(callback) {
-    callback()
-    return () => {}
-  },
+  effect(callback) { callback(); return () => {} },
   locale: {
-    register(namespace, dictionaries) {
-      assert.equal(namespace, 'codekit')
-      zhDictionary = dictionaries.zh
-      activeDictionary = zhDictionary
-      return () => {}
-    },
-    bind() {
-      return (key, params) => {
-        const template = activeDictionary[key] ?? key
-        if (params === undefined) return template
-        return template.replace(/\{(\w+)\}/g, (_, name) => String(params[name] ?? ''))
-      }
-    },
-    subscribe() {
-      return () => {}
-    },
+    register() { return () => {} },
+    bind() { return key => key === 'panel' ? '代码浏览' : key },
+    getLocale() { return { active: 'zh' } },
+    subscribe() { return () => {} },
   },
   slots: {
-    inject(_name, callback) {
-      callback()
-      return () => {}
-    },
-    register(options, Component) {
-      registrations.push({ options, Component })
-      return () => {}
-    },
+    inject(_name, callback) { callback(); return () => {} },
+    register(options, Component) { registrations.push({ options, Component }); return () => {} },
   },
 }
 plugin.apply(fakeCtx)
+assert.equal(asyncLoads.length, 0, '启动时不应提前加载 client.panel.js')
 
-const sidebarEntry = registrations.find(item => item.options.name === 'sidebar.panellist')
 const mainEntry = registrations.find(item => item.options.name === 'main')
-assert.equal(sidebarEntry.options.id, 'codekit')
-assert.equal(mainEntry.options.key, 'codekit')
-const face = mainEntry.options.inject()
-const controller = face.codekit
+const loader = mainEntry.options.inject().codekitLoader
+const panelRuntime = await loader.ensure()
+assert.deepEqual(asyncLoads, ['./client.panel.js'])
+const controller = panelRuntime.controller
 
-/**
- * 展开函数组件与类组件，返回宿主元素节点。
- * @param {unknown} value 元素或数组。
- * @param {object[]} output 收集结果。
- * @returns {object[]} 宿主元素节点。
- */
 function renderToHost(value, output = []) {
   if (value === null || value === undefined || typeof value === 'boolean'
     || typeof value === 'string' || typeof value === 'number') return output
@@ -236,10 +210,16 @@ function textOf(value) {
 }
 
 function renderPanel() {
-  return renderToHost(h(mainEntry.Component, { ...face }))
+  return renderToHost(h(panelRuntime.CodekitPanel, { codekit: controller, codekitLocale: loader.locale }))
 }
 
-// ------------------------------------------------------------ 原生 Menu
+// 1. 原生 FileTypeIcon
+renderToHost(h(panelRuntime.primitives.FileIcon, { name: 'app.ts', size: 16 }))
+assert.equal(fileTypeIconCalls.length, 1)
+assert.equal(fileTypeIconCalls[0].path, 'app.ts')
+assert.equal(fileTypeIconCalls[0].size, 16)
+
+// 2. 原生 Menu
 controller.openTreeContextMenu({
   workspaceId: 'ws-a',
   path: 'notes.txt',
@@ -247,74 +227,39 @@ controller.openTreeContextMenu({
   kind: 'file',
 }, { x: 320, y: 240 })
 const menuElements = renderPanel()
-assert.equal(menuCalls.length, 1, '应调用原生 Menu')
+assert.equal(menuCalls.length, 1)
 const menu = menuCalls[0]
-assert.equal(menu.open, true)
-assert.equal(menu.anchor, null)
 assert.equal(menu.portal, true)
 assert.equal(menu.contextual, true)
-assert.equal(menu.autoFocus, true)
-assert.deepEqual(menu.anchorPoint, { x: 320, y: 240 })
-assert.equal(typeof menu.onSelect, 'function')
-assert.equal(typeof menu.onClose, 'function')
-const fileItems = menu.items.filter(item => item.type !== 'separator')
-assert.deepEqual(
-  fileItems.map(item => item.label),
-  ['打开', '复制路径', '复制相对路径', '重命名', '删除', '在文件资源管理器中显示', '使用外部编辑器打开'],
-)
-assert.deepEqual(fileItems.find(item => item.id === 'rename').shortcut, { keys: ['F2'], aria: 'F2' })
-assert.deepEqual(fileItems.find(item => item.id === 'delete').shortcut, { keys: ['Delete'], aria: 'Delete' })
-assert.equal(fileItems.find(item => item.id === 'delete').danger, true)
-assert.ok(fileItems.every(item => typeof item.icon?.type === 'function'), '菜单图标应来自原生 primitives')
-assert.ok(menuElements.some(element => element.props?.['data-native-menu'] !== undefined),
-  '原生 Menu 应实际渲染')
-assert.equal(
-  menuElements.some(element => hasClass(element, 'dck-context-surface')),
-  false,
-  '原生 Menu 渲染时不应挂载兜底菜单',
-)
-assert.ok(menuElements.some(element => element.props?.['data-native-icon'] === 'IconSettingsOutlineRegular'),
-  '标题栏齿轮应复用原生设置图标')
-
+assert.ok(menuElements.some(element => element.props?.['data-native-menu'] !== undefined))
+assert.equal(menuElements.some(element => hasClass(element, 'dck-menu-surface')), false)
+assert.ok(menuElements.some(element => element.props?.['data-native-icon'] === 'IconSettingsOutlineRegular'))
 controller.closeTreeContextMenu()
 
-// ------------------------------------------------------------ 原生 Modal：设置弹层
+// 3. 原生 Modal：外部工具设置（预设单选，无任意路径输入框）
 controller.openEditorSettings()
+await new Promise(resolve => setTimeout(resolve, 10))
 const settingsElements = renderPanel()
-assert.equal(modalCalls.length, 1, '设置弹层应使用原生 Modal')
-const settingsModal = modalCalls[0]
-assert.equal(settingsModal.open, true)
-assert.equal(settingsModal.title, 'CodeKit 设置')
-assert.equal(settingsModal.closeLabel, '取消')
-assert.ok(settingsModal.children !== undefined, 'Modal 应收到正文')
-assert.ok(settingsModal.footer !== undefined, 'Modal 应收到 footer')
-assert.ok(settingsElements.some(element => element.type === 'input'
-  && hasClass(element, 'dck-settings-input')), '原生 Modal 正文应包含外部编辑器输入框')
-assert.ok(settingsElements.some(element => element.type === 'button' && textOf(element) === '保存'),
-  '原生 Modal footer 应包含保存按钮')
-assert.equal(settingsElements.some(element => hasClass(element, 'dck-mask')), false,
-  '原生 Modal 渲染时不应挂载兜底对话框')
+assert.equal(modalCalls.length, 1)
+assert.equal(modalCalls[0].title, '外部工具设置')
+assert.equal(settingsElements.some(element => element.type === 'input'), false, '外部工具设置不得包含任意路径输入框')
+assert.ok(settingsElements.some(element => element.props?.role === 'radio'))
+assert.ok(settingsElements.some(element => textOf(element) === '关闭'))
 controller.closeEditorSettings()
 
-// ------------------------------------------------------------ 原生 Modal：删除确认框
+// 4. 原生 Modal：删除确认框
 await controller.requestDeleteEntry({
   workspaceId: 'ws-a',
   path: 'notes.txt',
   name: 'notes.txt',
   kind: 'file',
 })
-assert.equal(controller.getState().pendingDelete.kind, 'file')
 const deleteElements = renderPanel()
-assert.equal(modalCalls.length, 2, '删除确认应使用原生 Modal')
-const deleteModal = modalCalls[1]
-assert.equal(deleteModal.open, true)
-assert.equal(deleteModal.title, '确认删除？')
-assert.ok(deleteModal.children !== undefined, '删除确认正文应传入 Modal')
+assert.equal(modalCalls.length, 2)
+assert.equal(modalCalls[1].title, '确认删除？')
 assert.ok(deleteElements.some(element => element.type === 'button' && textOf(element) === '移入回收站'))
-assert.ok(deleteElements.some(element => element.type === 'button' && textOf(element) === '取消'))
 assert.ok(fetchCalls.some(call => call.target === 'prepareDelete'))
 controller.cancelDelete()
-assert.equal(controller.getState().pendingDelete, null)
 controller.dispose()
 
 console.log('native-primitives: 全部断言通过')

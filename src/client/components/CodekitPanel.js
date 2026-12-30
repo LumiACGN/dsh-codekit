@@ -1,0 +1,589 @@
+/**
+ * CodeKit 主面板容器组件。
+ */
+
+import { STYLES } from '../styles.js'
+import {
+  SIDEBAR_DEFAULT,
+  SIDEBAR_MAX,
+  SIDEBAR_MIN,
+  detectDarkMode,
+  localeCodeOf,
+  nodeKey,
+  shortcutLabel,
+} from '../utils.js'
+
+export function createCodekitPanel(React, primitives, components) {
+  const h = React.createElement
+  const { Icons, menuIcon, PortalMenu, buildTreeContextMenuItems } = primitives
+  const {
+    EmptyState,
+    TreeNode,
+    Welcome,
+    TabBar,
+    Breadcrumbs,
+    FileContent,
+    SearchPane,
+    QuickOpenPalette,
+    UnsavedCloseDialog,
+    ReplaceConfirmDialog,
+    DeleteConfirmDialog,
+    EditorSettingsDialog,
+  } = components
+
+  function CodekitPanel(props) {
+    const controller = props.codekit
+    const locale = props.codekitLocale
+    const state = React.useSyncExternalStore(controller.subscribe, controller.getState)
+    const stateRef = React.useRef(state)
+    stateRef.current = state
+    const [, setLocaleTick] = React.useState(0)
+    const rootRef = React.useRef(null)
+    const quickInputRef = React.useRef(null)
+    const searchInputRef = React.useRef(null)
+    const replaceInputRef = React.useRef(null)
+    const inlineInputRef = React.useRef(null)
+    const quickOpenReturnFocusRef = React.useRef(null)
+    const lastFocusedRef = React.useRef(null)
+    const cleanupResizeRef = React.useRef(null)
+    const [tabMenu, setTabMenu] = React.useState(null)
+    const [quickOpenOpen, setQuickOpenOpen] = React.useState(false)
+    const quickOpenOpenRef = React.useRef(false)
+    quickOpenOpenRef.current = quickOpenOpen
+    const localeCode = localeCodeOf(locale)
+
+    React.useEffect(() => {
+      if (locale === undefined || locale === null || typeof locale.subscribe !== 'function') return undefined
+      return locale.subscribe(() => setLocaleTick(value => value + 1))
+    }, [locale])
+
+    React.useEffect(() => {
+      void controller.boot()
+      void controller.prefetchPathIndex()
+    }, [controller])
+
+    React.useEffect(() => {
+      controller.setEditorLocale(localeCode)
+    }, [controller, localeCode])
+
+    React.useEffect(() => {
+      controller.setDarkMode(detectDarkMode())
+      if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return undefined
+      const query = window.matchMedia('(prefers-color-scheme: dark)')
+      const sync = () => controller.setDarkMode(detectDarkMode())
+      if (typeof query.addEventListener === 'function') query.addEventListener('change', sync)
+      let observer = null
+      if (typeof MutationObserver === 'function' && typeof document !== 'undefined' && document.documentElement) {
+        observer = new MutationObserver(sync)
+        observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'data-color-scheme', 'class'] })
+      }
+      return () => {
+        if (typeof query.removeEventListener === 'function') query.removeEventListener('change', sync)
+        observer?.disconnect()
+      }
+    }, [controller])
+
+    React.useEffect(() => {
+      if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return undefined
+      const onFocusIn = event => {
+        const target = event.target
+        if (target !== null && target !== undefined && typeof rootRef.current?.contains === 'function'
+          && rootRef.current.contains(target)) lastFocusedRef.current = target
+      }
+      document.addEventListener('focusin', onFocusIn, true)
+      return () => document.removeEventListener('focusin', onFocusIn, true)
+    }, [])
+
+    React.useEffect(() => {
+      if (state.view !== 'search' || !state.sidebarVisible) return
+      const target = state.search.focusTarget === 'replace' ? replaceInputRef.current : searchInputRef.current
+      if (target === null || target === undefined) return
+      if (typeof target.focus === 'function') target.focus()
+      if (state.search.focusTarget !== 'replace' && typeof target.select === 'function') target.select()
+    }, [state.view, state.sidebarVisible, state.search.focusTick, state.search.focusTarget])
+
+    React.useEffect(() => {
+      const edit = state.inlineEdit
+      if (edit === null || edit === undefined) return
+      const input = inlineInputRef.current
+      if (input === null || input === undefined) return
+      if (typeof input.focus === 'function') input.focus()
+      if (edit.mode === 'rename' && typeof input.select === 'function') input.select()
+    }, [state.inlineEdit?.focusTick])
+
+    React.useEffect(() => {
+      const request = state.treeFocusRequest
+      if (request === null || request === undefined) return
+      const root = rootRef.current
+      if (root === null || root === undefined || typeof root.querySelectorAll !== 'function') return
+      for (const row of root.querySelectorAll('.dck-row')) {
+        if (row?.dataset?.dckWorkspace === request.workspaceId && row?.dataset?.dckPath === request.relativePath) {
+          if (typeof row.focus === 'function') row.focus({ preventScroll: true })
+          break
+        }
+      }
+    }, [state.treeFocusRequest?.tick])
+
+    React.useEffect(() => {
+      if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return undefined
+      const onKeyDown = event => {
+        if (!(event.ctrlKey || event.metaKey) || event.altKey) return
+        const key = String(event.key).toLowerCase()
+        if (event.shiftKey) {
+          if (key !== 'f' && key !== 'h') return
+          const root = rootRef.current
+          if (root === null || root === undefined || root.isConnected === false) return
+          if (typeof root.getClientRects === 'function' && root.getClientRects().length === 0) return
+          const target = event.target
+          const tagName = typeof target?.tagName === 'string' ? target.tagName.toLowerCase() : ''
+          const targetIsEditable = tagName === 'input' || tagName === 'textarea' || tagName === 'select' || target?.isContentEditable === true
+          if (targetIsEditable && typeof root.contains === 'function' && !root.contains(target)) return
+          event.preventDefault()
+          setTabMenu(null)
+          controller.closeTreeContextMenu()
+          if (quickOpenOpenRef.current) return
+          if (stateRef.current.pendingClose !== null || stateRef.current.search.confirmReplaceAll !== null
+            || stateRef.current.pendingDelete !== null || stateRef.current.editorSettings.open === true) return
+          if (key === 'f') {
+            const inSearchPane = typeof target?.closest === 'function' && target.closest('.dck-search-pane') !== null
+            const selected = inSearchPane ? '' : controller.getEditorSelection()
+            controller.openSearchPanel({ replace: false, prefill: selected.length > 0 ? selected : null })
+          } else {
+            controller.openSearchPanel({ replace: true })
+          }
+          return
+        }
+        if (key !== 'p' && key !== 's') return
+        const root = rootRef.current
+        if (root === null || root === undefined || root.isConnected === false) return
+        if (typeof root.getClientRects === 'function' && root.getClientRects().length === 0) return
+        const target = event.target
+        const tagName = typeof target?.tagName === 'string' ? target.tagName.toLowerCase() : ''
+        const targetIsEditable = tagName === 'input' || tagName === 'textarea' || tagName === 'select' || target?.isContentEditable === true
+        if (targetIsEditable && typeof root.contains === 'function' && !root.contains(target)) return
+        controller.closeTreeContextMenu()
+        if (stateRef.current.pendingClose !== null || stateRef.current.search.confirmReplaceAll !== null
+          || stateRef.current.pendingDelete !== null || stateRef.current.editorSettings.open === true) {
+          event.preventDefault()
+          return
+        }
+        if (key === 's') {
+          event.preventDefault()
+          setTabMenu(null)
+          const activeId = stateRef.current.activeTabId
+          if (activeId !== null) void controller.saveTab(activeId)
+          return
+        }
+        event.preventDefault()
+        setTabMenu(null)
+        if (quickOpenOpenRef.current) {
+          const input = quickInputRef.current
+          if (input !== null && input !== undefined && typeof input.focus === 'function') input.focus()
+          if (input !== null && input !== undefined && typeof input.select === 'function') input.select()
+        } else {
+          quickOpenReturnFocusRef.current = typeof document !== 'undefined' ? (document.activeElement ?? null) : null
+          setQuickOpenOpen(true)
+        }
+      }
+      window.addEventListener('keydown', onKeyDown, true)
+      return () => window.removeEventListener('keydown', onKeyDown, true)
+    }, [controller])
+
+    React.useEffect(() => () => {
+      if (typeof cleanupResizeRef.current === 'function') cleanupResizeRef.current()
+    }, [])
+
+    const t = controller.t
+    const activeTab = state.tabs.find(tab => tab.id === state.activeTabId) ?? null
+    const activeFile = activeTab === null ? null : state.files[activeTab.id]
+
+    const openTabMenu = (event, tabId) => {
+      event.preventDefault()
+      controller.closeTreeContextMenu()
+      setTabMenu({ tabId, x: event.clientX, y: event.clientY })
+    }
+
+    const beginResize = event => {
+      if (event.button !== undefined && event.button !== 0) return
+      event.preventDefault()
+      if (typeof window === 'undefined') return
+      if (typeof cleanupResizeRef.current === 'function') cleanupResizeRef.current()
+      const startX = event.clientX
+      const startWidth = controller.getState().sidebarWidth
+      const move = moveEvent => {
+        controller.setSidebarWidth(startWidth + (moveEvent.clientX - startX))
+      }
+      const finish = () => {
+        controller.commitSidebarWidth()
+        window.removeEventListener('pointermove', move)
+        window.removeEventListener('pointerup', finish)
+        window.removeEventListener('pointercancel', finish)
+        cleanupResizeRef.current = null
+      }
+      window.addEventListener('pointermove', move)
+      window.addEventListener('pointerup', finish)
+      window.addEventListener('pointercancel', finish)
+      cleanupResizeRef.current = finish
+    }
+
+    const isExplorer = state.view === 'explorer'
+    let sidebarContent = null
+    if (isExplorer) {
+      const isBootLoading = state.loading && state.workspaces.length === 0
+      const roots = state.workspaces
+        .map(workspace => state.nodes[nodeKey(workspace.id, '')])
+        .filter(Boolean)
+      if (isBootLoading) {
+        sidebarContent = h(EmptyState, {
+          icon: h('span', { className: 'dck-spinner', style: { width: '16px', height: '16px' }, 'aria-hidden': true }),
+          title: t('loadingWorkspaces'),
+        })
+      } else if (roots.length === 0) {
+        sidebarContent = h(EmptyState, {
+          icon: Icons.explorer(22),
+          title: t('emptyWorkspacesTitle'),
+          hint: t('emptyWorkspacesHint'),
+          action: h('button', { type: 'button', className: 'dck-btn', onClick: () => { void controller.refresh() } }, t('refresh')),
+        })
+      } else {
+        sidebarContent = h('div', {
+          className: 'dck-tree dck-scroll',
+          onScroll: () => controller.closeTreeContextMenu(),
+        },
+        h('div', { className: 'dck-tree-inner' },
+          roots.map(root => h(TreeNode, {
+            key: root.key,
+            node: root,
+            state,
+            controller,
+            t,
+            activeTab,
+            onTreeContextMenu: (node, event) => {
+              setTabMenu(null)
+              controller.openTreeContextMenu(node, { x: event.clientX, y: event.clientY })
+            },
+            inlineInputRef,
+          })),
+        ))
+      }
+    } else {
+      sidebarContent = h(SearchPane, {
+        state,
+        controller,
+        t,
+        searchInputRef,
+        replaceInputRef,
+      })
+    }
+
+    const handleTreeMenuSelect = (menu, id) => {
+      if (menu === null || menu === undefined) return
+      controller.closeTreeContextMenu()
+      const target = {
+        workspaceId: menu.workspaceId,
+        path: menu.relativePath,
+        relativePath: menu.relativePath,
+        name: menu.name,
+        kind: menu.kind,
+      }
+      if (id === 'new-file') controller.beginCreateInline('file', target)
+      else if (id === 'new-folder') controller.beginCreateInline('folder', target)
+      else if (id === 'search-folder') void controller.searchInFolder(target)
+      else if (id === 'copy-path') void controller.copyNodePath(target, true)
+      else if (id === 'copy-relative') void controller.copyNodePath(target, false)
+      else if (id === 'reveal') void controller.revealTreeNode(target)
+      else if (id === 'rename') controller.beginRenameInline(target)
+      else if (id === 'delete') void controller.requestDeleteEntry(target)
+      else if (id === 'open') void controller.openFile({ workspaceId: menu.workspaceId, path: menu.relativePath, name: menu.name, kind: 'file' })
+      else if (id === 'open-external') void controller.openExternalEditor(target)
+      else if (id === 'refresh-workspace') void controller.refreshWorkspaceTree({ workspaceId: menu.workspaceId })
+      else if (id === 'collapse-workspace') controller.collapseWorkspaceTree({ workspaceId: menu.workspaceId })
+    }
+
+    const search = state.search
+    const searchHasResults = search.groups.length > 0
+    let searchAnyExpanded = false
+    for (const group of search.groups) {
+      if (search.collapsedWorkspaces[group.workspaceId] === true) continue
+      if (group.files.some(file => search.collapsedFiles[file.id] === false)) {
+        searchAnyExpanded = true
+        break
+      }
+    }
+
+    const tabMenuItems = tabMenu === null ? [] : [
+      { id: 'close', label: t('closeTab') },
+      { type: 'separator', id: 'sep-tab' },
+      { id: 'close-others', label: t('closeOthers'), disabled: state.tabs.length <= 1 },
+      { id: 'close-all', label: t('closeAll') },
+    ]
+
+    const modalOpen = state.pendingClose !== null
+    const replaceConfirmOpen = search.confirmReplaceAll !== null
+    const backgroundBlocked = modalOpen || quickOpenOpen || replaceConfirmOpen
+      || state.pendingDelete !== null || state.editorSettings.open === true
+
+    return h('div', { ref: rootRef, className: 'dck-root' },
+      h('style', { key: 'style' }, STYLES),
+      h('header', {
+        className: 'dck-header',
+        inert: backgroundBlocked ? true : undefined,
+        'aria-hidden': backgroundBlocked ? true : undefined,
+      },
+        h('div', { className: 'dck-brand' },
+          h('span', { className: 'dck-brand-mark' }, Icons.logo(18)),
+          h('span', { className: 'dck-brand-name' }, t('appName')),
+        ),
+        h('button', {
+          type: 'button',
+          className: 'dck-quick',
+          title: t('quickHint'),
+          'aria-label': t('quickPlaceholder'),
+          'aria-haspopup': 'dialog',
+          'aria-expanded': quickOpenOpen,
+          'aria-keyshortcuts': 'Control+P Meta+P',
+          onClick: event => {
+            quickOpenReturnFocusRef.current = event?.currentTarget
+              ?? (typeof document !== 'undefined' ? (document.activeElement ?? null) : null)
+            setTabMenu(null)
+            controller.closeTreeContextMenu()
+            setQuickOpenOpen(true)
+          },
+        },
+          h('span', { className: 'dck-quick-icon' }, Icons.search(14)),
+          h('span', { className: 'dck-quick-placeholder' }, t('quickPlaceholder')),
+          h('kbd', { className: 'dck-kbd', title: t('quickHint') }, shortcutLabel()),
+        ),
+        h('div', { className: 'dck-header-tail' },
+          h('button', {
+            type: 'button',
+            className: 'dck-tool',
+            title: t('editorSettingsTitle'),
+            'aria-label': t('editorSettingsTitle'),
+            onClick: () => {
+              setTabMenu(null)
+              controller.closeTreeContextMenu()
+              controller.openEditorSettings()
+            },
+          }, menuIcon('settings', Icons.settings(15))),
+        ),
+      ),
+      h('div', {
+        className: 'dck-body',
+        inert: backgroundBlocked ? true : undefined,
+        'aria-hidden': backgroundBlocked ? true : undefined,
+      },
+        h('nav', { className: 'dck-activity', 'aria-label': t('activityLabel') },
+          h('button', {
+            type: 'button',
+            className: `dck-act${state.view === 'explorer' && state.sidebarVisible ? ' dck-act-active' : ''}`,
+            title: t('explorer'),
+            'aria-label': t('explorer'),
+            'aria-pressed': state.view === 'explorer' && state.sidebarVisible,
+            onClick: () => controller.selectView('explorer'),
+          }, Icons.explorer(17)),
+          h('button', {
+            type: 'button',
+            className: `dck-act${state.view === 'search' && state.sidebarVisible ? ' dck-act-active' : ''}`,
+            title: t('search'),
+            'aria-label': t('search'),
+            'aria-pressed': state.view === 'search' && state.sidebarVisible,
+            onClick: () => {
+              if (state.view === 'search') controller.selectView('search')
+              else controller.openSearchPanel({ replace: false })
+            },
+          }, Icons.search(17)),
+        ),
+        state.sidebarVisible
+          ? h('aside', {
+            className: 'dck-sidebar',
+            style: { width: `${state.sidebarWidth}px` },
+            'aria-label': t(isExplorer ? 'explorer' : 'search'),
+          },
+          h('div', { className: 'dck-sidebar-head' },
+            h('div', { className: 'dck-sidebar-title' }, t(isExplorer ? 'explorer' : 'search')),
+            isExplorer
+              ? h('div', { className: 'dck-sidebar-actions' },
+                h('button', {
+                  type: 'button',
+                  className: 'dck-tool',
+                  title: t('refreshTree'),
+                  'aria-label': t('refreshTree'),
+                  disabled: state.loading,
+                  onClick: () => { void controller.refresh() },
+                }, h('span', { className: state.loading ? 'dck-spinning' : undefined }, Icons.refresh(14))),
+                h('button', {
+                  type: 'button',
+                  className: 'dck-tool',
+                  title: t('collapseAll'),
+                  'aria-label': t('collapseAll'),
+                  onClick: () => controller.collapseAll(),
+                }, Icons.collapse(14)),
+                h('button', {
+                  type: 'button',
+                  className: `dck-tool${state.showIgnored ? ' dck-on' : ''}`,
+                  title: t(state.showIgnored ? 'hideIgnored' : 'showIgnored'),
+                  'aria-label': t(state.showIgnored ? 'hideIgnored' : 'showIgnored'),
+                  'aria-pressed': state.showIgnored,
+                  onClick: () => controller.setShowIgnored(!state.showIgnored),
+                }, Icons.eye(state.showIgnored, 14)),
+              )
+              : h('div', { className: 'dck-sidebar-actions' },
+                h('button', {
+                  type: 'button',
+                  className: 'dck-tool',
+                  title: t('searchRefresh'),
+                  'aria-label': t('searchRefresh'),
+                  disabled: search.query.length === 0 || search.replacing,
+                  onClick: () => { void controller.runSearch() },
+                }, h('span', { className: search.status === 'searching' ? 'dck-spinning' : undefined }, Icons.refresh(14))),
+                h('button', {
+                  type: 'button',
+                  className: 'dck-tool',
+                  title: searchAnyExpanded ? t('searchCollapseAll') : t('searchExpandAll'),
+                  'aria-label': searchAnyExpanded ? t('searchCollapseAll') : t('searchExpandAll'),
+                  disabled: !searchHasResults || search.replacing,
+                  onClick: () => controller.setAllSearchCollapsed(searchAnyExpanded),
+                }, Icons.collapse(14)),
+                h('button', {
+                  type: 'button',
+                  className: 'dck-tool',
+                  title: t('searchClear'),
+                  'aria-label': t('searchClear'),
+                  disabled: search.replacing || (!searchHasResults && search.status === 'idle' && search.error === null && search.notice === null),
+                  onClick: () => controller.clearSearchResults(),
+                }, Icons.close(12)),
+              ),
+          ),
+          h('div', { className: 'dck-sidebar-body' },
+            state.error !== null && isExplorer
+              ? h('div', { className: 'dck-banner', role: 'alert' },
+                h('span', { className: 'dck-banner-text' }, state.error),
+                h('button', { type: 'button', className: 'dck-link', onClick: () => { void controller.refresh() } }, t('retry')),
+              )
+              : null,
+            sidebarContent,
+          ))
+          : null,
+        state.sidebarVisible
+          ? h('div', {
+            className: 'dck-resizer',
+            role: 'separator',
+            tabIndex: 0,
+            'aria-orientation': 'vertical',
+            'aria-label': t('resizeSidebar'),
+            'aria-valuemin': SIDEBAR_MIN,
+            'aria-valuemax': SIDEBAR_MAX,
+            'aria-valuenow': state.sidebarWidth,
+            onPointerDown: beginResize,
+            onDoubleClick: () => {
+              controller.setSidebarWidth(SIDEBAR_DEFAULT)
+              controller.commitSidebarWidth()
+            },
+            onKeyDown: event => {
+              let next = null
+              if (event.key === 'ArrowLeft') next = state.sidebarWidth - 16
+              else if (event.key === 'ArrowRight') next = state.sidebarWidth + 16
+              else if (event.key === 'Home') next = SIDEBAR_DEFAULT
+              if (next === null) return
+              event.preventDefault()
+              controller.setSidebarWidth(next)
+              controller.commitSidebarWidth()
+            },
+          })
+          : null,
+        h('section', { className: 'dck-editor', 'aria-label': t('editorLabel') },
+          state.tabs.length > 0 ? h(TabBar, { state, controller, t, openMenu: openTabMenu }) : null,
+          activeTab !== null ? h(Breadcrumbs, { tab: activeTab, file: activeFile, t, controller }) : null,
+          activeTab !== null
+            ? h('div', { className: 'dck-editor-body' },
+              h(FileContent, { tab: activeTab, file: activeFile, state, controller, t }),
+            )
+            : h(Welcome, { t }),
+        ),
+      ),
+      state.toasts.length > 0
+        ? h('div', { className: 'dck-toasts', role: 'region', 'aria-live': 'polite' },
+          state.toasts.map(item => h('div', {
+            key: item.id,
+            className: `dck-toast${item.tone === 'error' ? ' dck-toast-error' : (item.tone === 'success' ? ' dck-toast-success' : '')}`,
+            role: item.tone === 'error' ? 'alert' : 'status',
+          },
+          h('span', null, item.text),
+          h('button', {
+            type: 'button',
+            className: 'dck-toast-close',
+            'aria-label': t('dialogClose'),
+            onClick: () => controller.dismissToast(item.id),
+          }, Icons.close(10)),
+          )),
+        )
+        : null,
+      tabMenu !== null
+        ? h(PortalMenu, {
+          key: 'tab-context-menu',
+          items: tabMenuItems,
+          anchorPoint: { x: tabMenu.x, y: tabMenu.y },
+          onSelect: id => {
+            const tabId = tabMenu.tabId
+            setTabMenu(null)
+            if (id === 'close') controller.closeTab(tabId)
+            else if (id === 'close-others') controller.closeOtherTabs(tabId)
+            else if (id === 'close-all') controller.closeAllTabs()
+          },
+          onClose: () => setTabMenu(null),
+        })
+        : null,
+      state.contextMenu !== null
+        ? h(PortalMenu, {
+          key: 'tree-context-menu',
+          items: buildTreeContextMenuItems(state.contextMenu, t),
+          anchorPoint: { x: state.contextMenu.x, y: state.contextMenu.y },
+          onSelect: id => handleTreeMenuSelect(state.contextMenu, id),
+          onClose: () => controller.closeTreeContextMenu(),
+        })
+        : null,
+      quickOpenOpen
+        ? h(QuickOpenPalette, {
+          controller,
+          state,
+          t,
+          onClose: () => {
+            controller.releasePathIndex()
+            setQuickOpenOpen(false)
+          },
+          inputRef: quickInputRef,
+          returnFocusRef: quickOpenReturnFocusRef,
+          loadRuntime: () => controller.loadQuickOpenRuntime(),
+        })
+        : null,
+      replaceConfirmOpen
+        ? h(ReplaceConfirmDialog, {
+          confirm: search.confirmReplaceAll,
+          replacing: search.replacing === true,
+          controller,
+          returnFocusRef: lastFocusedRef,
+          t,
+        })
+        : null,
+      state.pendingDelete !== null
+        ? h(DeleteConfirmDialog, { pending: state.pendingDelete, controller, t })
+        : null,
+      state.editorSettings.open === true
+        ? h(EditorSettingsDialog, { settings: state.editorSettings, controller, t })
+        : null,
+      state.pendingClose !== null
+        ? h(UnsavedCloseDialog, {
+          pending: state.pendingClose,
+          tabs: state.tabs,
+          files: state.files,
+          controller,
+          returnFocusRef: lastFocusedRef,
+          t,
+        })
+        : null,
+    )
+  }
+
+  return { CodekitPanel }
+}

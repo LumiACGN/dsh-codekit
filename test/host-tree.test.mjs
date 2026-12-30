@@ -56,6 +56,7 @@ await fs.writeFile(path.join(workspaceA, 'big.txt'), 'y'.repeat(100), 'utf8')
 await fs.writeFile(path.join(workspaceA, 'over2mb.txt'), Buffer.alloc(DEFAULT_MAX_FILE_BYTES + 1, 0x61))
 await fs.writeFile(path.join(workspaceA, 'image.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a]))
 await fs.writeFile(path.join(workspaceA, 'contains-nul.dat'), Buffer.from([0x61, 0x00, 0x62]))
+await fs.writeFile(path.join(workspaceA, 'late-nul.txt'), Buffer.concat([Buffer.alloc(9000, 0x61), Buffer.from([0x00, 0x62])]))
 await fs.writeFile(path.join(workspaceA, 'invalid.dat'), Buffer.from([0xc3, 0x28]))
 await fs.writeFile(path.join(workspaceA, 'src', 'index.js'), 'export const answer = 42\n', 'utf8')
 await fs.writeFile(path.join(workspaceA, 'src', 'deep', 'nested.ts'), 'export type Id = string\n', 'utf8')
@@ -230,8 +231,8 @@ await expectError(service.listDirectory({ workspaceId: 'ws-a', path: 'does-not-e
 if (directoryLinkCreated) {
   await expectError(
     service.listDirectory({ workspaceId: 'ws-a', path: 'escape-dir' }),
-    'path-outside-workspace',
-    403,
+    'symlink-not-supported',
+    400,
   )
 }
 
@@ -270,6 +271,11 @@ assert.deepEqual(await service.readFile({ workspaceId: 'ws-a', path: 'contains-n
   size: 3,
   reason: 'binary',
 })
+assert.deepEqual(await service.readFile({ workspaceId: 'ws-a', path: 'late-nul.txt' }), {
+  kind: 'binary',
+  size: 9002,
+  reason: 'binary',
+}, '8 KB 之后的 NUL 字节也必须拦截为 binary')
 assert.deepEqual(await service.readFile({ workspaceId: 'ws-a', path: 'invalid.dat' }), {
   kind: 'binary',
   size: 2,
@@ -288,7 +294,7 @@ await assert.rejects(service.readFile({ workspaceId: 'ws-a', path: 'src' }), err
   return true
 })
 if (fileLinkCreated) {
-  await expectError(service.readFile({ workspaceId: 'ws-a', path: 'escape.txt' }), 'path-outside-workspace', 403)
+  await expectError(service.readFile({ workspaceId: 'ws-a', path: 'escape.txt' }), 'symlink-not-supported', 400)
 }
 
 // ------------------------------------------------------------ 保存与并发校验
@@ -380,7 +386,7 @@ if (fileLinkCreated) {
     path: 'escape.txt',
     text: 'x',
     expectedMtimeMs: 1,
-  }), 'path-outside-workspace', 403)
+  }), 'symlink-not-supported', 400)
 }
 
 const smallBefore = await smallLimitService.readFile({ workspaceId: 'ws-a', path: 'small-save.txt' })
@@ -417,6 +423,11 @@ function makeRequest(method, url, bodyText = '') {
   return {
     method,
     url,
+    headers: {
+      'content-type': 'application/json',
+      'x-dsh-codekit': '1',
+      'sec-fetch-site': 'same-origin',
+    },
     async *[Symbol.asyncIterator]() {
       if (bodyText.length > 0) yield Buffer.from(bodyText, 'utf8')
     },

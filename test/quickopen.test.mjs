@@ -19,9 +19,9 @@ const fakeWindow = {
 }
 const chunkSource = fs.readFileSync(path.join(packageRoot, 'client.quickopen.js'), 'utf8')
 new Function('window', chunkSource)(fakeWindow)
-const registration = registrations.get('dsh-codekit/client.quickopen.js')
+const registration = registrations.get('@lumiacgn/dsh-codekit/client.quickopen.js')
 assert.ok(registration, '应注册 client.quickopen.js 分片')
-assert.equal(registration.id, 'dsh-codekit')
+assert.equal(registration.id, '@lumiacgn/dsh-codekit')
 assert.equal(registration.deps, undefined, 'Quick Open 分片不应有外部依赖')
 assert.equal(/require\((["'])(?!\.\/)/u.test(chunkSource), false, '不应同步加载第三方依赖')
 const runtime = registration.factory(() => {

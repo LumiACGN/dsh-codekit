@@ -4,15 +4,26 @@
  * 约束：
  * - 每次 listDirectory 只 readdir 一层，目录内容由调用方按展开动作逐层请求；
  * - 读取文件前先 stat，超过 2 MiB 直接返回 too-large，不分配文件缓冲；
- * - 只读 UTF-8 文本；二进制扩展名、NUL 字节、非 UTF-8 内容均返回 binary；
- * - 工作区目录来自注册表，所有相对路径按工作区真实路径校验，软链接不能越界。
- * - 保存只写已存在的普通文件，要求 UTF-8 文本、大小上限与与读取时一致的修改时间。
+ * - 全量探测 NUL 字节与 UTF-8 编码，读取前后核验 size/mtimeMs 防并发截断；
+ * - 所有相对路径均拒绝符号链接与工作区越界。
+ * - 保存只写已存在的普通文件，要求 UTF-8 文本、大小上限与一致的修改时间，并保留 UTF-8 BOM。
  */
 
 import fs from 'node:fs/promises'
 import path from 'node:path'
 
+import {
+  BINARY_EXTENSIONS,
+  CodekitError,
+  mapFileSystemError,
+  normalizeRelativePath,
+  readFully,
+  resolveWorkspaceTarget,
+  writeFully,
+} from './fs-utils.js'
 import { listRegisteredWorkspaces } from './workspaces.js'
+
+export { CodekitError, normalizeRelativePath }
 
 /** 默认预览与保存上限：2 MiB。 */
 export const DEFAULT_MAX_FILE_BYTES = 2 * 1024 * 1024
@@ -36,35 +47,6 @@ export const DEFAULT_IGNORED_DIRECTORIES = Object.freeze([
   '.cache',
   'coverage',
 ])
-
-/**
- * 已知的二进制扩展名：在读取内容前先做快速拒绝。
- * 没有列在这里的二进制文件仍会被 NUL 探测或 UTF-8 解码拦截。
- */
-const BINARY_EXTENSIONS = new Set([
-  '.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.bmp', '.avif',
-  '.pdf', '.zip', '.gz', '.tgz', '.bz2', '.xz', '.7z', '.rar', '.tar',
-  '.exe', '.dll', '.so', '.dylib', '.bin', '.class', '.jar', '.war', '.wasm',
-  '.o', '.obj', '.a', '.lib', '.pdb',
-  '.woff', '.woff2', '.ttf', '.otf', '.eot',
-  '.mp3', '.mp4', '.wav', '.ogg', '.flac', '.mov', '.avi', '.mkv', '.webm',
-  '.sqlite', '.db', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx',
-])
-
-/** 结构化业务错误：API 层据 status/code 映射 HTTP 响应。 */
-export class CodekitError extends Error {
-  /**
-   * @param {string} message 面向用户的消息。
-   * @param {string} code 稳定错误码。
-   * @param {number} status HTTP 状态码。
-   */
-  constructor(message, code = 'bad-request', status = 400) {
-    super(message)
-    this.name = 'CodekitError'
-    this.code = code
-    this.status = status
-  }
-}
 
 /**
  * 规范化忽略目录配置。未提供时用内置清单；显式传空数组表示不忽略任何目录。
@@ -137,88 +119,10 @@ export function sortEntries(entries) {
 }
 
 /**
- * 把文件系统异常转换为业务错误。
- * @param {unknown} error 原始异常。
- * @returns {Error} 可抛出的异常。
- */
-function mapFileSystemError(error) {
-  if (error instanceof CodekitError) return error
-  const code = typeof error === 'object' && error !== null ? error.code : undefined
-  if (code === 'ENOENT') return new CodekitError('文件或目录不存在', 'path-not-found', 404)
-  if (code === 'EACCES' || code === 'EPERM') return new CodekitError('没有权限读取该路径', 'permission-denied', 403)
-  if (code === 'ENOTDIR' || code === 'EISDIR') return new CodekitError('路径类型不符合预期', 'invalid-path', 400)
-  return error
-}
-
-/**
- * 校验客户端传来的工作区相对路径，并统一成 `/` 分隔。
- * @param {unknown} input 原始路径。
- * @param {boolean} allowRoot 是否允许工作区根（空字符串）。
- * @returns {string} 规范化后的相对路径。
- */
-export function normalizeRelativePath(input, allowRoot = false) {
-  const value = input === undefined || input === null ? '' : input
-  if (typeof value !== 'string') throw new CodekitError('路径必须是字符串', 'invalid-path', 400)
-  if (value === '') {
-    if (allowRoot) return ''
-    throw new CodekitError('缺少文件路径', 'path-required', 400)
-  }
-  if (value.length > 4096) throw new CodekitError('路径过长', 'invalid-path', 400)
-  if (value.includes('\0') || value.includes('\\') || value.includes(':')) {
-    throw new CodekitError('路径包含非法字符', 'invalid-path', 400)
-  }
-  if (path.posix.isAbsolute(value) || path.win32.isAbsolute(value)) {
-    throw new CodekitError('只能使用工作区内的相对路径', 'path-not-relative', 400)
-  }
-  const segments = value.split('/')
-  for (const segment of segments) {
-    if (segment === '' || segment === '.' || segment === '..') {
-      throw new CodekitError('路径包含非法片段', 'invalid-path', 400)
-    }
-  }
-  return segments.join('/')
-}
-
-/**
- * 判断目标是否位于根目录内（含根目录本身），Windows 下忽略大小写。
- * @param {string} root 根目录。
- * @param {string} target 目标路径。
- * @returns {boolean} 是否在根内。
- */
-function isInsideRoot(root, target) {
-  const caseInsensitive = process.platform === 'win32'
-  const from = caseInsensitive ? root.toLowerCase() : root
-  const to = caseInsensitive ? target.toLowerCase() : target
-  const rel = path.relative(from, to)
-  return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel))
-}
-
-/** 按块读取，避免把不完整的单次 read 当成整个文件。 */
-async function readFully(handle, buffer, length, position) {
-  let offset = 0
-  while (offset < length) {
-    const { bytesRead } = await handle.read(buffer, offset, length - offset, position + offset)
-    if (bytesRead === 0) break
-    offset += bytesRead
-  }
-  return offset
-}
-
-/** 从指定位置完整写入，处理单次 write 只写一部分的情况。 */
-async function writeFully(handle, buffer) {
-  let offset = 0
-  while (offset < buffer.length) {
-    const { bytesWritten } = await handle.write(buffer, offset, buffer.length - offset, offset)
-    if (bytesWritten === 0) throw new CodekitError('写入文件失败', 'write-failed', 500)
-    offset += bytesWritten
-  }
-}
-
-/**
  * 创建文件树服务。
  * @param {any} ctx Host 上下文。
- * @param {{ ignoredDirectories?: unknown, maxFileBytes?: number, fsImpl?: typeof fs }} [options] 选项；maxFileBytes 仅用于测试与内部调整。
- * @returns {{ bootstrap: Function, listDirectory: Function, readFile: Function }} 服务。
+ * @param {{ ignoredDirectories?: unknown, maxFileBytes?: number, fsImpl?: typeof fs }} [options] 选项。
+ * @returns {{ bootstrap: Function, listDirectory: Function, readFile: Function, saveFile: Function }} 服务。
  */
 export function createTreeService(ctx, options = {}) {
   const fsImpl = options.fsImpl ?? fs
@@ -228,7 +132,6 @@ export function createTreeService(ctx, options = {}) {
   const ignoredDirectories = normalizeIgnoredDirectories(options.ignoredDirectories)
   const ignoredKeys = new Set(ignoredDirectories.map(name => name.toLowerCase()))
 
-  /** 在某次请求的工作区清单中定位工作区。 */
   function requireWorkspace(workspaceId) {
     if (typeof workspaceId !== 'string' || workspaceId.length === 0) {
       throw new CodekitError('缺少工作区标识', 'workspace-required', 400)
@@ -238,7 +141,6 @@ export function createTreeService(ctx, options = {}) {
     return workspace
   }
 
-  /** 解析工作区真实根目录。 */
   async function workspaceRoot(workspace) {
     try {
       return await fsImpl.realpath(workspace.path)
@@ -246,26 +148,8 @@ export function createTreeService(ctx, options = {}) {
       if (error?.code === 'ENOENT') {
         throw new CodekitError(`工作区目录不可用：${workspace.title}`, 'workspace-unavailable', 404)
       }
-      throw mapFileSystemError(error)
+      throw mapFileSystemError(error, '没有权限读取该路径')
     }
-  }
-
-  /** 解析工作区内的真实路径，并拒绝通过符号链接逃逸。 */
-  async function resolveInside(rootReal, relativePath) {
-    const candidate = path.resolve(rootReal, relativePath)
-    if (!isInsideRoot(rootReal, candidate)) {
-      throw new CodekitError('路径超出工作区范围', 'path-outside-workspace', 403)
-    }
-    let real
-    try {
-      real = await fsImpl.realpath(candidate)
-    } catch (error) {
-      throw mapFileSystemError(error)
-    }
-    if (!isInsideRoot(rootReal, real)) {
-      throw new CodekitError('路径超出工作区范围', 'path-outside-workspace', 403)
-    }
-    return real
   }
 
   /** 只读元数据：工作区清单与限制值，不扫描目录。 */
@@ -285,14 +169,16 @@ export function createTreeService(ctx, options = {}) {
    */
   async function listDirectory(input = {}) {
     const workspace = requireWorkspace(input.workspaceId)
-    const relativePath = normalizeRelativePath(input.path, true)
     const rootReal = await workspaceRoot(workspace)
-    const directory = await resolveInside(rootReal, relativePath)
+    const target = await resolveWorkspaceTarget(fsImpl, rootReal, input.path, {
+      allowRoot: true,
+      rejectSymlinks: true,
+    })
     let dirents
     try {
-      dirents = await fsImpl.readdir(directory, { withFileTypes: true })
+      dirents = await fsImpl.readdir(target.real, { withFileTypes: true })
     } catch (error) {
-      throw mapFileSystemError(error)
+      throw mapFileSystemError(error, '没有权限读取该路径')
     }
     const entries = []
     for (const dirent of dirents) {
@@ -301,73 +187,87 @@ export function createTreeService(ctx, options = {}) {
       const name = dirent.name
       entries.push({
         name,
-        path: relativePath === '' ? name : `${relativePath}/${name}`,
+        path: target.normalized === '' ? name : `${target.normalized}/${name}`,
         kind,
         ignored: kind === 'directory' && ignoredKeys.has(name.toLowerCase()),
       })
     }
-    return { path: relativePath, entries: sortEntries(entries) }
+    return { path: target.normalized, entries: sortEntries(entries) }
   }
 
   /**
-   * 读取文件，先做大小检查，再做二进制/UTF-8 检查。
+   * 读取文件：拒绝符号链接，先做大小与二进制扩展名检查，再全量读取并核验 NUL/UTF-8 及并发变更。
    * @param {{ workspaceId: unknown, path?: unknown }} input 请求。
    * @returns {Promise<object>} text / binary / too-large 三种结果之一。
    */
   async function readFile(input = {}) {
     const workspace = requireWorkspace(input.workspaceId)
-    const relativePath = normalizeRelativePath(input.path, false)
     const rootReal = await workspaceRoot(workspace)
-    const target = await resolveInside(rootReal, relativePath)
+    const resolved = await resolveWorkspaceTarget(fsImpl, rootReal, input.path, {
+      allowRoot: false,
+      rejectSymlinks: true,
+    })
     let handle
     try {
-      handle = await fsImpl.open(target, 'r')
+      handle = await fsImpl.open(resolved.real, 'r')
     } catch (error) {
-      throw mapFileSystemError(error)
+      throw mapFileSystemError(error, '没有权限读取该路径')
     }
     try {
-      const stats = await handle.stat()
-      if (!stats.isFile()) throw new CodekitError('只能打开文件', 'not-a-file', 400)
-      const size = stats.size
-      if (size > maxFileBytes) return { kind: 'too-large', size, limit: maxFileBytes }
-      if (BINARY_EXTENSIONS.has(path.extname(relativePath).toLowerCase())) {
-        return { kind: 'binary', size, reason: 'binary' }
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const stats = await handle.stat()
+        if (!stats.isFile()) throw new CodekitError('只能打开文件', 'not-a-file', 400)
+        const size = stats.size
+        if (size > maxFileBytes) return { kind: 'too-large', size, limit: maxFileBytes }
+        if (BINARY_EXTENSIONS.has(path.extname(resolved.normalized).toLowerCase())) {
+          return { kind: 'binary', size, reason: 'binary' }
+        }
+        if (size === 0) {
+          const afterEmpty = await handle.stat()
+          if (afterEmpty.size !== 0 || Math.abs(afterEmpty.mtimeMs - stats.mtimeMs) > 0.001) {
+            if (attempt === 0) continue
+            throw new CodekitError('文件在读取期间发生变化，请重试', 'file-changed', 409)
+          }
+          return { kind: 'text', text: '', size: 0, mtimeMs: stats.mtimeMs }
+        }
+        const buffer = Buffer.allocUnsafe(size)
+        const bytesRead = await readFully(handle, buffer, size, 0)
+        const after = await handle.stat()
+        if (after.size > maxFileBytes) return { kind: 'too-large', size: after.size, limit: maxFileBytes }
+        if (after.size !== size || Math.abs(after.mtimeMs - stats.mtimeMs) > 0.001 || bytesRead !== size) {
+          if (attempt === 0) continue
+          throw new CodekitError('文件在读取期间发生变化，请重试', 'file-changed', 409)
+        }
+        const slice = buffer.subarray(0, bytesRead)
+        if (slice.includes(0)) return { kind: 'binary', size: bytesRead, reason: 'binary' }
+        let text
+        try {
+          text = new TextDecoder('utf-8', { fatal: true }).decode(slice)
+        } catch {
+          return { kind: 'binary', size: bytesRead, reason: 'unsupported-encoding' }
+        }
+        return { kind: 'text', text, size: bytesRead, mtimeMs: stats.mtimeMs }
       }
-      if (size === 0) return { kind: 'text', text: '', size: 0, mtimeMs: stats.mtimeMs }
-
-      const probeLength = Math.min(size, 8192)
-      const probe = Buffer.allocUnsafe(probeLength)
-      const probed = await readFully(handle, probe, probeLength, 0)
-      if (probe.subarray(0, probed).includes(0)) {
-        return { kind: 'binary', size, reason: 'binary' }
-      }
-
-      const buffer = Buffer.allocUnsafe(size)
-      const bytesRead = await readFully(handle, buffer, size, 0)
-      const after = await handle.stat()
-      if (after.size > maxFileBytes) return { kind: 'too-large', size: after.size, limit: maxFileBytes }
-      let text
-      try {
-        text = new TextDecoder('utf-8', { fatal: true }).decode(buffer.subarray(0, bytesRead))
-      } catch {
-        return { kind: 'binary', size: bytesRead, reason: 'unsupported-encoding' }
-      }
-      return { kind: 'text', text, size: bytesRead, mtimeMs: stats.mtimeMs }
+      throw new CodekitError('文件在读取期间发生变化，请重试', 'file-changed', 409)
     } catch (error) {
-      throw mapFileSystemError(error)
+      throw mapFileSystemError(error, '没有权限读取该路径')
     } finally {
       await handle.close().catch(() => {})
     }
   }
 
   /**
-   * 保存 UTF-8 文本到已存在的普通文件，并携带乐观并发校验。
+   * 保存 UTF-8 文本到已存在的普通文件，并携带乐观并发校验与 UTF-8 BOM 保留。
    * @param {{ workspaceId: unknown, path?: unknown, text?: unknown, expectedMtimeMs?: unknown }} input 请求。
    * @returns {Promise<{ size: number, mtimeMs: number }>} 保存后的文件元信息。
    */
   async function saveFile(input = {}) {
     const workspace = requireWorkspace(input.workspaceId)
-    const relativePath = normalizeRelativePath(input.path, false)
+    const rootReal = await workspaceRoot(workspace)
+    const resolved = await resolveWorkspaceTarget(fsImpl, rootReal, input.path, {
+      allowRoot: false,
+      rejectSymlinks: true,
+    })
     if (typeof input.text !== 'string') throw new CodekitError('文件内容必须是字符串', 'invalid-text', 400)
     const expectedMtimeMs = Number(input.expectedMtimeMs)
     if (!Number.isFinite(expectedMtimeMs)) {
@@ -378,13 +278,11 @@ export function createTreeService(ctx, options = {}) {
     if (buffer.length > maxFileBytes) {
       throw new CodekitError('保存内容超过允许的文件大小上限', 'file-too-large', 413)
     }
-    const rootReal = await workspaceRoot(workspace)
-    const target = await resolveInside(rootReal, relativePath)
     let handle
     try {
-      handle = await fsImpl.open(target, 'r+')
+      handle = await fsImpl.open(resolved.real, 'r+')
     } catch (error) {
-      throw mapFileSystemError(error)
+      throw mapFileSystemError(error, '没有权限写入该路径')
     }
     try {
       const before = await handle.stat()
@@ -392,8 +290,6 @@ export function createTreeService(ctx, options = {}) {
       if (Math.abs(before.mtimeMs - expectedMtimeMs) > 0.001) {
         throw new CodekitError('文件已在磁盘上发生变化，请重新打开后再编辑', 'file-changed', 409)
       }
-      // 编辑器缓冲不包含 BOM（readFile 解码时已剥离），保存时若原文件带
-      // UTF-8 BOM 则恢复它，避免普通保存或搜索替换刷新后的保存丢失 BOM。
       let saveBuffer = buffer
       try {
         const bom = Buffer.allocUnsafe(3)
@@ -414,7 +310,7 @@ export function createTreeService(ctx, options = {}) {
       const after = await handle.stat()
       return { size: saveBuffer.length, mtimeMs: after.mtimeMs }
     } catch (error) {
-      throw mapFileSystemError(error)
+      throw mapFileSystemError(error, '没有权限写入该路径')
     } finally {
       await handle.close().catch(() => {})
     }

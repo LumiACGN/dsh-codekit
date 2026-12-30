@@ -20,12 +20,15 @@ const GAP_PENALTY = 0.35
 const NEGATIVE_INFINITY = -1e9
 
 const derivedCache = new WeakMap()
-const scratch = {
-  n: 0,
-  m: 0,
-  prev: new Float64Array(0),
-  curr: new Float64Array(0),
-  parents: new Int32Array(0),
+
+function createScratch() {
+  return {
+    n: 0,
+    m: 0,
+    prev: new Float64Array(0),
+    curr: new Float64Array(0),
+    parents: new Int32Array(0),
+  }
 }
 
 function isDigit(char) {
@@ -86,7 +89,7 @@ function analyze(entry) {
   return cached
 }
 
-function ensureScratch(n, m) {
+function ensureScratch(scratch, n, m) {
   if (scratch.n < n) {
     scratch.n = Math.max(n, 256)
     scratch.prev = new Float64Array(scratch.n)
@@ -103,9 +106,9 @@ function ensureScratch(n, m) {
 
 /**
  * 在文本中寻找查询的子序列匹配，并返回带边界奖励的近似最优得分与位置。
- * 使用有界 DP：文件名通常很短；路径只在文件名未命中时才参与。
+ * 每个搜索会话持有独立 scratch，避免异步分片让出期间与回车同步 commit 并发污染。
  */
-function fuzzyScore(text, query, boundaries) {
+function fuzzyScore(text, query, boundaries, scratch) {
   const n = text.length
   const m = query.length
   if (m === 0 || m > n) return null
@@ -117,7 +120,7 @@ function fuzzyScore(text, query, boundaries) {
   }
   if (cursor < m) return null
 
-  ensureScratch(n, m)
+  ensureScratch(scratch, n, m)
   const prev = scratch.prev
   const curr = scratch.curr
   const parents = scratch.parents
@@ -235,13 +238,13 @@ function compareResults(left, right) {
   return 0
 }
 
-function scoreEntry(entry, query, recentRanks, recentCount) {
+function scoreEntry(entry, query, recentRanks, recentCount, scratch) {
   if (entry === null || typeof entry !== 'object') return null
   if (typeof entry.workspaceId !== 'string' || typeof entry.relativePath !== 'string' || typeof entry.fileName !== 'string') return null
   const derived = analyze(entry)
   const m = query.length
   const recentRank = recentRanks.get(recentKey(entry))
-  let match = fuzzyScore(derived.lowerFileName, query, derived.fileNameBoundaries)
+  let match = fuzzyScore(derived.lowerFileName, query, derived.fileNameBoundaries, scratch)
   let mode = 'file'
   let fileNamePositions = []
   let pathPositions = []
@@ -257,7 +260,7 @@ function scoreEntry(entry, query, recentRanks, recentCount) {
   } else {
     if (derived.pathLower === null) derived.pathLower = derived.relativePath.toLowerCase()
     if (derived.pathBoundaries === null) derived.pathBoundaries = boundaryMask(derived.relativePath)
-    match = fuzzyScore(derived.pathLower, query, derived.pathBoundaries)
+    match = fuzzyScore(derived.pathLower, query, derived.pathBoundaries, scratch)
     if (match === null) return null
     mode = 'path'
     score = PATH_TIER + match.score
@@ -327,10 +330,11 @@ export function searchPaths(entries, rawQuery, options = {}) {
     recentRanks.set(recentKey(recent[index]), index)
   }
   const best = []
+  const scratch = createScratch()
   let total = 0
   if (Array.isArray(entries)) {
     for (const entry of entries) {
-      const result = scoreEntry(entry, query, recentRanks, recent.length)
+      const result = scoreEntry(entry, query, recentRanks, recent.length, scratch)
       if (result === null) continue
       total += 1
       if (best.length < limit) {
@@ -391,12 +395,13 @@ export async function searchPathsAsync(entries, rawQuery, options = {}) {
   const yieldControl = typeof options.yieldControl === 'function' ? options.yieldControl : yieldToMain
   const isCancelled = typeof options.isCancelled === 'function' ? options.isCancelled : () => false
   const best = []
+  const scratch = createScratch()
   let total = 0
   for (let start = 0; start < source.length; start += chunkSize) {
     if (isCancelled()) return null
     const end = Math.min(source.length, start + chunkSize)
     for (let index = start; index < end; index += 1) {
-      const result = scoreEntry(source[index], query, recentRanks, recent.length)
+      const result = scoreEntry(source[index], query, recentRanks, recent.length, scratch)
       if (result === null) continue
       total += 1
       if (best.length < limit) {

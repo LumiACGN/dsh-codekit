@@ -15,7 +15,9 @@ import os from 'node:os'
 import path from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 
-import { CodekitError, normalizeIgnoredDirectories } from './tree.js'
+import { CodekitError, escapeGlobName } from './fs-utils.js'
+import { globSource } from './search-core.js'
+import { normalizeIgnoredDirectories } from './tree.js'
 import { listRegisteredWorkspaces } from './workspaces.js'
 
 /** 缓存格式版本；结构变化时使旧缓存自然失效。 */
@@ -102,49 +104,6 @@ function compareEntries(left, right) {
   const b = right.relativePath.toLowerCase()
   if (a !== b) return a < b ? -1 : 1
   return left.relativePath < right.relativePath ? -1 : (left.relativePath > right.relativePath ? 1 : 0)
-}
-
-/** 把 glob 片段转换为正则表达式源码。 */
-function globSource(pattern) {
-  let output = ''
-  for (let index = 0; index < pattern.length; index += 1) {
-    const char = pattern[index]
-    if (char === '*') {
-      if (pattern[index + 1] === '*') {
-        if (pattern[index + 2] === '/') {
-          output += '(?:.*/)?'
-          index += 2
-        } else {
-          output += '.*'
-          index += 1
-        }
-      } else {
-        output += '[^/]*'
-      }
-      continue
-    }
-    if (char === '?') {
-      output += '[^/]'
-      continue
-    }
-    if (char === '[') {
-      const close = pattern.indexOf(']', index + 1)
-      if (close > index + 1) {
-        let content = pattern.slice(index + 1, close)
-        if (content.startsWith('!')) content = `^${content.slice(1)}`
-        output += `[${content.replace(/\\/gu, '\\\\')}]`
-        index = close
-        continue
-      }
-    }
-    if (char === '\\' && index + 1 < pattern.length) {
-      index += 1
-      output += pattern[index].replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
-      continue
-    }
-    output += char.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
-  }
-  return output
 }
 
 /**
@@ -245,32 +204,32 @@ export function discoverFileTools(options = {}) {
     if (typeof executable !== 'string' || executable.length === 0) continue
     resourceRoots.push(path.join(path.dirname(executable), 'resources'))
   }
+  const rgBinary = process.platform === 'win32' ? 'rg.exe' : 'rg'
+  const platformPackages = [`ripgrep-${process.platform}-${process.arch}`]
+  if (process.arch !== 'x64') platformPackages.push(`ripgrep-${process.platform}-x64`)
   for (const resources of resourceRoots) {
     if (typeof resources !== 'string' || resources.length === 0) continue
-    const bundled = path.join(
-      resources,
-      'app.asar.unpacked',
-      'dsh',
-      'node_modules',
-      '@vscode',
-      'ripgrep-win32-x64',
-      'bin',
-      'rg.exe',
-    )
-    const key = bundled.toLowerCase()
-    if (!seen.has(key) && existsSync(bundled)) {
-      seen.add(key)
-      candidates.push({ kind: 'rg', command: bundled, label: 'rg (bundled)' })
+    for (const pkgName of platformPackages) {
+      const bundled = path.join(
+        resources,
+        'app.asar.unpacked',
+        'dsh',
+        'node_modules',
+        '@vscode',
+        pkgName,
+        'bin',
+        rgBinary,
+      )
+      const key = bundled.toLowerCase()
+      if (!seen.has(key) && existsSync(bundled)) {
+        seen.add(key)
+        candidates.push({ kind: 'rg', command: bundled, label: 'rg (bundled)' })
+      }
     }
   }
   candidates.push({ kind: 'fd', command: 'fd', label: 'fd' })
   candidates.push({ kind: 'fd', command: 'fdfind', label: 'fdfind' })
   return candidates
-}
-
-/** 转义传给 ripgrep/fd 的目录名 glob。 */
-function escapeGlobName(name) {
-  return name.replace(/[*?[\]{}]/gu, '\\$&')
 }
 
 /** 为高速工具生成参数。 */
@@ -462,12 +421,13 @@ export function createPathIndexService(ctx, options = {}) {
     return cacheLoadPromise
   }
 
-  function makeSnapshot(includeFiles = true) {
+  function makeSnapshot(includeFiles = true, unchanged = false) {
+    const omit = !includeFiles || unchanged
     const snapshot = {
       revision: state.revision,
       generatedAt: state.generatedAt,
       building: rebuildPromise !== null,
-      files: includeFiles ? state.files : [],
+      files: omit ? [] : state.files,
       stats: {
         total: state.files.length,
         maxFilesPerWorkspace,
@@ -480,7 +440,8 @@ export function createPathIndexService(ctx, options = {}) {
       error: lastBuildError,
       cacheError: lastCacheError,
     }
-    if (!includeFiles) snapshot.filesOmitted = true
+    if (omit) snapshot.filesOmitted = true
+    if (unchanged) snapshot.unchanged = true
     return snapshot
   }
 
@@ -772,7 +733,8 @@ export function createPathIndexService(ctx, options = {}) {
       buildAttempted = true
       queueRebuild().catch(() => {})
     }
-    return makeSnapshot(options?.includeFiles !== false)
+    const unchanged = Number.isSafeInteger(options?.sinceRevision) && options.sinceRevision === state.revision
+    return makeSnapshot(options?.includeFiles !== false, unchanged)
   }
 
   /**
@@ -808,7 +770,17 @@ export function createPathIndexService(ctx, options = {}) {
       if (hasIgnoredSegment(normalized, ignoredKeys)) return false
       const workspaceCount = state.files.filter(entry => entry.workspaceId === workspaceId).length
       if (workspaceCount >= maxFilesPerWorkspace || state.files.length >= maxTotalFiles) return false
-      state.files = [...state.files, makeIndexEntry(workspaceId, normalized)].sort(compareEntries)
+      const entry = makeIndexEntry(workspaceId, normalized)
+      let low = 0
+      let high = state.files.length
+      while (low < high) {
+        const mid = (low + high) >>> 1
+        if (compareEntries(state.files[mid], entry) < 0) low = mid + 1
+        else high = mid
+      }
+      const next = state.files.slice()
+      next.splice(low, 0, entry)
+      state.files = next
       state.revision += 1
       state.generatedAt = Date.now()
       await persistCache()

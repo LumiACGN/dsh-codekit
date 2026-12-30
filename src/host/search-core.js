@@ -3,6 +3,10 @@
  * 此文件不得导入 Node 内置模块，以便 esbuild 直接打进 client.search.js。
  */
 
+/** 单条 glob 模式最大长度与通配段数上限，防恶意 `.gitignore` / 搜索过滤触发 ReDoS。 */
+const MAX_GLOB_LENGTH = 512
+const MAX_GLOB_WILDCARD_SEGMENTS = 12
+
 /** 转义正则字面量。 */
 export function escapeRegExp(value) {
   return String(value).replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
@@ -16,6 +20,40 @@ export const MAX_SNIPPET_MATCH_PREVIEW = 200
 
 const SNIPPET_BEFORE = 120
 const SNIPPET_AFTER = 180
+
+/**
+ * 折叠连续通配符并校验复杂度上限；超限返回 null（调用方回退字面量匹配或跳过）。
+ * @param {string} raw 原始 glob。
+ * @returns {string | null} 折叠后的模式，超限时返回 null。
+ */
+export function collapseGlobPattern(raw) {
+  const input = String(raw ?? '')
+  if (input.length === 0 || input.length > MAX_GLOB_LENGTH) return null
+  const collapsed = input
+    .replace(/\*{3,}/gu, '*')
+    .replace(/(?:\*\*\/)+/gu, '**/')
+    .replace(/\/\*\*(?:\/\*\*)+/gu, '/**')
+  let wildcardSegments = 0
+  let inWildcard = false
+  for (let index = 0; index < collapsed.length; index += 1) {
+    const char = collapsed[index]
+    if (char === '\\') {
+      index += 1
+      inWildcard = false
+      continue
+    }
+    if (char === '*' || char === '?') {
+      if (!inWildcard) {
+        wildcardSegments += 1
+        if (wildcardSegments > MAX_GLOB_WILDCARD_SEGMENTS) return null
+        inWildcard = true
+      }
+    } else {
+      inWildcard = false
+    }
+  }
+  return collapsed
+}
 
 /**
  * 把一行裁剪为有界的展示片段。lineText 仍为原始行文本的子串，
@@ -52,11 +90,13 @@ export function makeMatchSnippet(lineText, start, end) {
 }
 
 /**
- * 把 glob 片段转换为正则表达式源码，支持 `*`、`?`、字符类与 `**`。
- * @param {string} pattern glob。
+ * 把 glob 片段转换为正则表达式源码，支持 `*`、`?`、字符类与 `**`，并防连续通配符 ReDoS。
+ * @param {string} rawPattern glob。
  * @returns {string} 正则源码。
  */
-export function globSource(pattern) {
+export function globSource(rawPattern) {
+  const pattern = collapseGlobPattern(rawPattern)
+  if (pattern === null) return escapeRegExp(String(rawPattern ?? ''))
   let output = ''
   for (let index = 0; index < pattern.length; index += 1) {
     const char = pattern[index]
@@ -177,9 +217,7 @@ function preserveCase(replacement, matchedText) {
   return replacement
 }
 
-/**
- * 计算单个匹配的替换文本（展开 `$1`/`$&`/`$$` 后可保留大小写）。
- */
+/** 计算单个匹配的替换文本（展开 `$1`/`$&`/`$$` 后可保留大小写）。 */
 export function replacementForMatch(match, replacement, regexMode, shouldPreserveCase) {
   const expanded = expandReplacement(match, replacement, regexMode)
   return shouldPreserveCase === true ? preserveCase(expanded, match.text) : expanded
@@ -244,6 +282,73 @@ export function replaceSingleInText(text, compiled, lineNumber, start, end, repl
   return { text: parts.join(''), changed: true, count: 1 }
 }
 
+/**
+ * 按精确目标列表批量替换（用于用户忽略部分匹配后安全替换其余条目）。
+ * 会先完整校验全部目标仍命中且不重叠；任一条失配即放弃修改并返回 `matchedCount < targets.length`。
+ * @param {string} text 原始文本（不含 BOM）。
+ * @param {object} compiled compileSearchPattern 结果。
+ * @param {Array<{ lineNumber: number, start: number, end: number, expectedText?: string }>} targets 目标列表。
+ * @param {string} replacement 替换文本。
+ * @param {boolean} [shouldPreserveCase=false] 是否保留大小写。
+ * @returns {{ text: string, count: number, matchedCount: number }} 替换结果。
+ */
+export function replaceMatchesInText(text, compiled, targets, replacement, shouldPreserveCase = false) {
+  if (!Array.isArray(targets) || targets.length === 0) {
+    return { text, count: 0, matchedCount: 0 }
+  }
+  const parts = splitLines(text)
+  const byLine = new Map()
+  for (const target of targets) {
+    const lineNumber = Number(target?.lineNumber)
+    const start = Number(target?.start)
+    const end = Number(target?.end)
+    if (!Number.isInteger(lineNumber) || lineNumber < 1 || !Number.isInteger(start) || !Number.isInteger(end) || end < start) {
+      return { text, count: 0, matchedCount: 0 }
+    }
+    const lineIndex = (lineNumber - 1) * 2
+    if (lineIndex >= parts.length) return { text, count: 0, matchedCount: 0 }
+    let bucket = byLine.get(lineNumber)
+    if (bucket === undefined) {
+      bucket = []
+      byLine.set(lineNumber, bucket)
+    }
+    bucket.push({ start, end, expectedText: typeof target?.expectedText === 'string' ? target.expectedText : undefined })
+  }
+  const planned = []
+  let matchedCount = 0
+  for (const [lineNumber, lineTargets] of byLine) {
+    const lineIndex = (lineNumber - 1) * 2
+    const line = parts[lineIndex]
+    const matches = findMatchesInLine(line, compiled)
+    const sorted = [...lineTargets].sort((a, b) => a.start - b.start || a.end - b.end)
+    const resolved = []
+    let previousEnd = -1
+    for (const target of sorted) {
+      if (target.start < previousEnd) return { text, count: 0, matchedCount }
+      const match = matches.find(item => item.start === target.start && item.end === target.end)
+      if (match === undefined) return { text, count: 0, matchedCount }
+      if (target.expectedText !== undefined && match.text !== target.expectedText) return { text, count: 0, matchedCount }
+      resolved.push(match)
+      previousEnd = target.end
+      matchedCount += 1
+    }
+    planned.push({ lineIndex, line, resolved })
+  }
+  if (matchedCount !== targets.length) return { text, count: 0, matchedCount }
+  let count = 0
+  for (const item of planned) {
+    let nextLine = item.line
+    for (let index = item.resolved.length - 1; index >= 0; index -= 1) {
+      const match = item.resolved[index]
+      const replacementText = replacementForMatch(match, replacement, compiled.regexMode, shouldPreserveCase)
+      nextLine = nextLine.slice(0, match.start) + replacementText + nextLine.slice(match.end)
+      count += 1
+    }
+    parts[item.lineIndex] = nextLine
+  }
+  return { text: parts.join(''), count, matchedCount }
+}
+
 function unquote(value) {
   const text = String(value ?? '').trim()
   if (text.length >= 2 && ((text.startsWith('"') && text.endsWith('"')) || (text.startsWith("'") && text.endsWith("'")))) {
@@ -294,14 +399,14 @@ export function parseSearchFilters(includeText, excludeText) {
       if (workspaceName.length > 0) workspaceNames.push(workspaceName)
       continue
     }
-    if (token.startsWith('!')) token = token.slice(1)
+    token = token.replace(/^!+/u, '')
     const rule = makeFilterRule(token)
     if (rule !== null) includeRules.push(rule)
   }
   for (const raw of String(excludeText ?? '').split(/[,\n]/u)) {
     let token = raw.trim()
     if (token.length === 0) continue
-    if (token.startsWith('!')) token = token.slice(1)
+    token = token.replace(/^!+/u, '')
     const rule = makeFilterRule(token)
     if (rule !== null) excludeRules.push(rule)
   }

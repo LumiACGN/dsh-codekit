@@ -15,12 +15,14 @@ import {
   parseSearchFilters,
   pathMatchesFilters,
   replaceAllInText,
+  replaceMatchesInText,
   replaceSingleInText,
   workspaceMatchesFilters,
 } from '../src/host/search-core.js'
 
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const source = fs.readFileSync(path.join(packageRoot, 'client.js'), 'utf8')
+const panelSource = fs.readFileSync(path.join(packageRoot, 'client.panel.js'), 'utf8')
 const searchChunkRegistration = (() => {
   let registration = null
   new Function('window', fs.readFileSync(path.join(packageRoot, 'client.search.js'), 'utf8'))({
@@ -119,6 +121,7 @@ let pathIndexRefreshRequests = 0
 let pathIndexFailure = null
 let searchDelayMs = 0
 let replaceSearchFails = false
+const replaceSearchFailPaths = new Set()
 let forceSearchTruncated = false
 let forceSearchWarnings = []
 let fakeTrashSupported = true
@@ -554,6 +557,8 @@ function fakeDeletePath(workspaceId, relativePath) {
 }
 
 async function fakeFetch(url, init = {}) {
+  assert.equal(init.headers?.['x-dsh-codekit'], '1', '请求必须携带 CSRF 校验头')
+  assert.equal(init.headers?.['content-type'], 'application/json', '请求必须声明 JSON Content-Type')
   if (init.signal?.aborted) {
     const error = new Error('aborted')
     error.name = 'AbortError'
@@ -617,10 +622,18 @@ async function fakeFetch(url, init = {}) {
     if (pathIndexFailure !== null) return failure(pathIndexFailure, 'index-failed', 500)
     const building = pathIndexPendingPolls > 0
     if (building) pathIndexPendingPolls -= 1
+    const revision = building ? Math.max(0, (pathIndexData.revision ?? 1) - 1) : pathIndexData.revision
+    const unchanged = !building
+      && Number.isSafeInteger(payload.sinceRevision)
+      && payload.sinceRevision === revision
+    const omitFiles = payload.includeFiles === false || unchanged
     return response({
       ...pathIndexData,
+      revision,
       building,
-      files: building ? pathIndexCachedFiles : pathIndexData.files,
+      unchanged,
+      filesOmitted: omitFiles,
+      files: omitFiles ? undefined : (building ? pathIndexCachedFiles : pathIndexData.files),
     })
   }
   if (action === 'refreshPathIndex') {
@@ -642,14 +655,40 @@ async function fakeFetch(url, init = {}) {
     const results = []
     const targets = payload.mode === 'single'
       ? [{ mode: 'single', workspaceId: payload.workspaceId, relativePath: payload.relativePath }]
-      : (payload.files ?? []).map(file => ({
-        mode: 'files',
-        workspaceId: file.workspaceId,
-        relativePath: file.relativePath,
-        expectedMatches: file.expectedMatches,
-      }))
+      : payload.mode === 'matches'
+        ? (payload.files ?? []).map(file => ({
+          mode: 'matches',
+          workspaceId: file.workspaceId,
+          relativePath: file.relativePath,
+          matches: Array.isArray(file.matches)
+            ? file.matches.map(item => ({
+              lineNumber: item?.lineNumber,
+              start: item?.start,
+              end: item?.end,
+              expectedText: typeof item?.matchText === 'string' ? item.matchText : undefined,
+            }))
+            : [],
+        }))
+        : (payload.files ?? []).map(file => ({
+          mode: 'files',
+          workspaceId: file.workspaceId,
+          relativePath: file.relativePath,
+          expectedMatches: file.expectedMatches,
+          matches: Array.isArray(file.matches)
+            ? file.matches.map(item => ({
+              lineNumber: item?.lineNumber,
+              start: item?.start,
+              end: item?.end,
+              expectedText: typeof item?.matchText === 'string' ? item.matchText : undefined,
+            }))
+            : null,
+        }))
     for (const target of targets) {
       const key = fileKey(target.workspaceId, target.relativePath)
+      if (replaceSearchFailPaths.has(target.relativePath)) {
+        results.push({ workspaceId: target.workspaceId, relativePath: target.relativePath, changed: false, replacements: 0, reason: 'write-failed' })
+        continue
+      }
       const entry = files.get(key)
       if (entry === undefined || entry.kind !== 'text') {
         results.push({ workspaceId: target.workspaceId, relativePath: target.relativePath, changed: false, replacements: 0, reason: 'path-not-found' })
@@ -658,9 +697,22 @@ async function fakeFetch(url, init = {}) {
       const text = savedTexts.has(key) ? savedTexts.get(key) : entry.text
       const replaced = target.mode === 'single'
         ? replaceSingleInText(text, compiled, payload.lineNumber, payload.start, payload.end, payload.replacement, payload.preserveCase === true, payload.matchText)
-        : replaceAllInText(text, compiled, payload.replacement, payload.preserveCase === true)
+        : target.mode === 'matches' || Array.isArray(target.matches)
+          ? replaceMatchesInText(text, compiled, target.matches, payload.replacement, payload.preserveCase === true)
+          : replaceAllInText(text, compiled, payload.replacement, payload.preserveCase === true)
       const count = replaced.count ?? 0
-      if (target.mode === 'files' && Number.isInteger(target.expectedMatches)
+      if (target.mode === 'matches' || Array.isArray(target.matches)) {
+        if (replaced.matchedCount !== target.matches.length) {
+          results.push({ workspaceId: target.workspaceId, relativePath: target.relativePath, changed: false, replacements: 0, reason: 'stale' })
+          continue
+        }
+        if (count === 0) {
+          results.push({ workspaceId: target.workspaceId, relativePath: target.relativePath, changed: false, replacements: 0, reason: 'no-match' })
+          continue
+        }
+        savedTexts.set(key, replaced.text)
+        results.push({ workspaceId: target.workspaceId, relativePath: target.relativePath, changed: true, replacements: count, reason: null })
+      } else if (target.mode === 'files' && Number.isInteger(target.expectedMatches)
         && target.expectedMatches >= 0 && count !== target.expectedMatches) {
         results.push({ workspaceId: target.workspaceId, relativePath: target.relativePath, changed: false, replacements: 0, reason: 'stale' })
       } else if (count > 0 && (target.mode !== 'single' || replaced.changed === true)) {
@@ -764,37 +816,37 @@ async function fakeFetch(url, init = {}) {
     })
   }
   if (action === 'externalEditorInfo') {
-    const editorPath = String(payload.editorPath ?? '').trim()
-    const valid = editorPath === '' || editorPath.toLowerCase().endsWith('.exe') || editorPath.includes('Editor')
+    if (typeof payload.editorPath === 'string' && payload.editorPath.trim() !== '') {
+      return failure('不允许通过接口指定任意可执行文件路径', 'editor-path-not-allowed', 400)
+    }
     return response({
       platform: 'win32',
-      configPath: '',
-      config: { path: '', valid: true, error: null, resolved: null },
-      manual: {
-        path: editorPath,
-        valid,
-        error: valid ? null : '外部编辑器路径无效',
-        resolved: editorPath === '' ? null : editorPath,
-      },
+      desktopService: true,
       detected: fakeDetectedEditors,
+      config: { configured: false, valid: true, error: null, label: null },
     })
   }
   if (action === 'openExternal') {
+    if (typeof payload.editorPath === 'string' && payload.editorPath.trim() !== '') {
+      return failure('不允许通过接口指定任意可执行文件路径', 'editor-path-not-allowed', 400)
+    }
     if (fakeExternalEditorError !== null) return failure(fakeExternalEditorError, 'editor-not-found', 404)
-    const label = payload.editorPath !== ''
-      ? '配置的编辑器'
-      : (fakeDetectedEditors[0]?.label ?? '自动编辑器')
+    const pref = typeof payload.preference === 'string' ? payload.preference : 'auto'
+    const label = pref === 'system'
+      ? '系统默认程序'
+      : (fakeDetectedEditors.find(item => item.id === pref)?.label ?? fakeDetectedEditors[0]?.label ?? '自动编辑器')
     return response({ editor: label, path: payload.relativePath })
   }
   return failure(`未知动作 ${action}`, 'unknown-action')
 }
 
-let captured = null
+const loadedChunks = new Map()
 const storage = new Map()
+const docKeyListeners = new Map()
 const fakeWindow = {
   __ModuleLoader__: {
     load(spec) {
-      captured = spec
+      loadedChunks.set(spec.chunk ?? spec.id, spec)
     },
   },
   localStorage: {
@@ -816,6 +868,17 @@ const fakeDocument = {
   activeElement: null,
   body: null,
   querySelector() { return null },
+  addEventListener(type, listener, capture = false) {
+    const key = `${type}:${Boolean(capture)}`
+    if (!docKeyListeners.has(key)) docKeyListeners.set(key, [])
+    docKeyListeners.get(key).push(listener)
+  },
+  removeEventListener(type, listener, capture = false) {
+    const key = `${type}:${Boolean(capture)}`
+    const list = docKeyListeners.get(key) ?? []
+    const index = list.indexOf(listener)
+    if (index >= 0) list.splice(index, 1)
+  },
 }
 
 const run = new Function(
@@ -828,9 +891,23 @@ const run = new Function(
   'clearInterval',
   `${source}\n//# sourceURL=client.js`,
 )
+const runPanel = new Function(
+  'window',
+  'document',
+  'fetch',
+  'setTimeout',
+  'clearTimeout',
+  'setInterval',
+  'clearInterval',
+  `${panelSource}\n//# sourceURL=client.panel.js`,
+)
 run(fakeWindow, fakeDocument, fakeFetch, setTimeout, clearTimeout, setInterval, clearInterval)
+runPanel(fakeWindow, fakeDocument, fakeFetch, setTimeout, clearTimeout, setInterval, clearInterval)
 
-assert.equal(captured?.id, 'dsh-codekit')
+const captured = loadedChunks.get('@lumiacgn/dsh-codekit')
+const panelChunk = loadedChunks.get('client.panel.js')
+assert.equal(captured?.id, '@lumiacgn/dsh-codekit')
+assert.equal(panelChunk?.id, '@lumiacgn/dsh-codekit')
 
 const node = (type, props, children) => ({ type, props: props ?? {}, children })
 const fakeReact = {
@@ -845,13 +922,23 @@ const fakeReact = {
   useRef(value) {
     return { current: value }
   },
+  useMemo(factory) {
+    return factory()
+  },
   useSyncExternalStore(_subscribe, getSnapshot) {
     return getSnapshot()
   },
 }
 const fakeEditorRuntime = makeFakeEditorRuntime()
+let panelModule = null
 const fakeRequire = id => (id === 'react' ? fakeReact : {})
 fakeRequire.async = async specifier => {
+  if (specifier === './client.panel.js') {
+    panelModule = panelChunk.factory(() => {
+      throw new Error('panel 不应直接 require 外部包')
+    })
+    return panelModule
+  }
   if (specifier !== './client.search.js') editorChunkRequests.push(specifier)
   if (specifier === './client.editor.js') return fakeEditorRuntime
   if (specifier === './client.search.js') return builtSearchRuntime
@@ -876,6 +963,9 @@ const fakeCtx = {
       enDictionary = dictionaries.en
       activeDictionary = zhDictionary
       return () => {}
+    },
+    getLocale() {
+      return { active: 'zh', locales: [], revision: 0 }
     },
     bind() {
       return (key, params) => {
@@ -907,7 +997,6 @@ assert.deepEqual(
   '中英文客户端词典的键应完全对称',
 )
 assert.equal(zhDictionary.panel, '代码浏览')
-assert.equal(enDictionary.searchTitle, 'Search across workspaces')
 assert.deepEqual(
   registrations.map(item => `${item.options.name}#${item.options.key ?? item.options.id}`),
   ['sidebar.panellist#codekit', 'main#codekit'],
@@ -920,9 +1009,15 @@ const mainEntry = registrations.find(item => item.options.name === 'main')
 const entryIcon = sidebarEntry.Component({ size: 20 })
 assert.equal(typeof entryIcon.type, 'string')
 const face = mainEntry.options.inject()
-assert.equal(typeof face.codekit.boot, 'function')
-assert.equal(face.codekitLocale, fakeCtx.locale)
-const controller = face.codekit
+assert.equal(typeof face.codekitLoader.ensure, 'function')
+assert.equal(face.codekitLoader.locale, fakeCtx.locale)
+const panelRuntime = await face.codekitLoader.ensure()
+assert.deepEqual(
+  Object.keys(panelModule.DICTIONARIES.zh).sort(),
+  Object.keys(panelModule.DICTIONARIES.en).sort(),
+  '中英文面板词典的键应完全对称',
+)
+const controller = panelRuntime.controller
 const stateOf = controller.getState
 const settle = () => new Promise(resolve => setTimeout(resolve, 12))
 
@@ -1348,13 +1443,15 @@ await cachedLoad
 assert.equal(stateOf().pathIndex.building, true)
 assert.deepEqual(stateOf().pathIndex.files.map(entry => entry.relativePath), ['cached/only.ts'], '首次加载应立即可用缓存')
 assert.equal(stateOf().pathIndex.status, 'ready')
-await new Promise(resolve => setTimeout(resolve, 470))
-assert.equal(pathIndexRequests, 2, '构建中应短暂轮询并在构建完成后停止')
+const callsBeforePoll = calls.length
+await new Promise(resolve => setTimeout(resolve, 680))
+assert.equal(pathIndexRequests, 3, '构建中应轻量轮询元数据并在 revision 前进后拉取一次完整列表')
+assert.ok(calls.slice(callsBeforePoll).some(entry => entry.action === 'pathIndex' && entry.payload.includeFiles === false), '轮询应使用 includeFiles: false')
 assert.deepEqual(stateOf().pathIndex.files.map(entry => entry.relativePath), ['fresh/new.ts'], '后台构建完成后应热更新结果')
 assert.equal(stateOf().pathIndex.building, false)
 assert.equal(stateOf().pathIndex.revision, 6)
-await new Promise(resolve => setTimeout(resolve, 460))
-assert.equal(pathIndexRequests, 2, '构建结束后不应继续轮询')
+await new Promise(resolve => setTimeout(resolve, 680))
+assert.equal(pathIndexRequests, 3, '构建结束后不应继续轮询')
 
 pathIndexData = {
   ...pathIndexData,
@@ -1421,8 +1518,8 @@ assert.equal(stateOf().pathIndex.status, 'loading', '无缓存且仍在构建时
 assert.equal(stateOf().pathIndex.files.length, 0)
 assert.equal(stateOf().pathIndex.building, true)
 assert.equal(stateOf().pathIndex.cacheError, '模拟缓存写入失败', '缓存读写错误应反馈到客户端状态')
-await new Promise(resolve => setTimeout(resolve, 470))
-assert.equal(pathIndexRequests, requestsBeforeEmptyBuild + 2)
+await new Promise(resolve => setTimeout(resolve, 680))
+assert.equal(pathIndexRequests, requestsBeforeEmptyBuild + 3)
 assert.equal(stateOf().pathIndex.status, 'ready')
 assert.equal(stateOf().pathIndex.building, false)
 assert.equal(stateOf().pathIndex.files.length, 0)
@@ -1450,7 +1547,7 @@ assert.equal(stateOf().pathIndex.files.length, 1, '构建中关闭只挂起释�
 const reopenedDuringBuild = await controller.loadPathIndex()
 assert.equal(reopenedDuringBuild.building, false)
 assert.equal(stateOf().pathIndex.files.length, 1, '构建中关闭后立即重开应取消挂起释放并保留新快照')
-await new Promise(resolve => setTimeout(resolve, 450))
+await new Promise(resolve => setTimeout(resolve, 680))
 assert.equal(stateOf().pathIndex.files.length, 1, '重开后的面板不应被先前挂起的释放清空')
 pathIndexData = savedIndexData
 await controller.refreshPathIndex()
@@ -1462,7 +1559,7 @@ pathIndexCachedFiles = [fakeIndexEntry('cached/poll.ts')]
 await controller.loadPathIndex()
 assert.equal(stateOf().pathIndex.building, true)
 controller.releasePathIndex()
-await new Promise(resolve => setTimeout(resolve, 500))
+await new Promise(resolve => setTimeout(resolve, 680))
 assert.equal(stateOf().pathIndex.files.length, 0, '构建中关闭后若未及时重开，内部轮询完成时仍应释放客户端数组')
 assert.equal(stateOf().pathIndex.status, 'idle')
 pathIndexData = savedIndexData
@@ -1678,12 +1775,12 @@ assert.equal(stateOf().sidebarVisible, true)
 controller.setSidebarWidth(999)
 assert.equal(stateOf().sidebarWidth, 560)
 controller.setSidebarWidth(-5)
-assert.equal(stateOf().sidebarWidth, 190)
+assert.equal(stateOf().sidebarWidth, 220)
 controller.setSidebarWidth(320)
 controller.commitSidebarWidth()
 assert.equal(storage.get('dsh-codekit.sidebar-width'), '320')
 controller.setSidebarWidth('not-a-number')
-assert.equal(stateOf().sidebarWidth, 284, '非法宽度回到默认值')
+assert.equal(stateOf().sidebarWidth, 300, '非法宽度回到默认值')
 controller.setSidebarWidth(320)
 controller.commitSidebarWidth()
 
@@ -1716,7 +1813,7 @@ function textOf(value) {
 }
 
 async function snapshot() {
-  return mainEntry.Component({ ...face })
+  return panelRuntime.CodekitPanel({ codekit: controller, codekitLocale: fakeCtx.locale })
 }
 
 async function openForUi() {
@@ -1815,9 +1912,8 @@ const crumbMeta = byClass('dck-readonly')[0]
 assert.equal(textOf(crumbMeta), '8 B', '干净文本文件的面包屑只显示大小')
 assert.equal(byClass('dck-save-btn')[0].props.disabled, true, '干净文件的保存按钮应禁用')
 assert.ok(String(byClass('dck-save-btn')[0].props.title).includes('Ctrl S'))
-for (const badge of ['dck-ficon-js', 'dck-ficon-json', 'dck-ficon-php', 'dck-ficon-markdown']) {
-  assert.ok(classNames.includes(badge), `应渲染自绘文件徽标 .${badge}`)
-}
+assert.ok(classNames.includes('dck-ficon'), '应渲染统一文件图标容器 .dck-ficon')
+assert.equal(classNames.includes('dck-ficon-js'), false, '不应再保留彩色贴纸徽标 .dck-ficon-js')
 const styleText = textOf(allElements.find(item => item.type === 'style'))
 for (const token of [
   'var(--dsw-alias-bg-base',
@@ -1835,8 +1931,8 @@ assert.ok(styleText.includes('--dck-syn-keyword:'))
 assert.ok(styleText.includes('.dck-mask{'))
 assert.ok(styleText.includes('.dck-quick-mask{'))
 assert.ok(styleText.includes('.dck-quick-match{'))
-assert.ok(styleText.includes('font-size:11.5px'))
-assert.ok(styleText.includes('height:22px'))
+assert.ok(styleText.includes('font-size:12px'))
+assert.ok(styleText.includes('height:26px'))
 assert.equal(styleText.includes('#15171a'), false, '不应写死深色主题底色')
 
 controller.setShowIgnored(true)
@@ -1924,7 +2020,7 @@ assert.ok(text.includes('取消') && text.includes('不保存并关闭'))
   const buttons = dialogElements.filter(item => item.type === 'button')
   const cancelButton = buttons.find(item => textOf(item) === '取消')
   assert.ok(cancelButton, '确认框应有取消按钮')
-  assert.ok(cancelButton.props.ref, '取消按钮应在挂载后接收初始焦点')
+  assert.equal(cancelButton.props['data-modal-autofocus'], '', '取消按钮应在挂载后接收初始焦点')
   assert.equal(cancelButton.props.autoFocus, undefined, '初始焦点应由 effect 设置，避免抢占对触发元素的记录')
   const discardButton = buttons.find(item => textOf(item) === '不保存并关闭')
   assert.equal(discardButton.props.disabled, false, '未保存且不在保存中时应允许丢弃关闭')
@@ -1959,6 +2055,15 @@ controller.closeAllTabs()
 // ------------------------------------------------------------ 搜索面板静态 UI
 
 function findComponent(value, name) {
+  const matches = item => {
+    if (typeof item.type !== 'function') return false
+    if (item.type.name === name) return true
+    if (name === 'SearchPane') return item.props?.searchInputRef !== undefined && item.props?.replaceInputRef !== undefined
+    if (name === 'ReplaceConfirmDialog') return item.props?.confirm !== undefined && item.props?.replacing !== undefined
+    if (name === 'QuickOpenPalette') return typeof item.props?.loadRuntime === 'function' && item.props?.inputRef !== undefined
+    if (name === 'UnsavedCloseDialog') return item.props?.pending !== undefined && item.props?.tabs !== undefined && item.props?.files !== undefined
+    return false
+  }
   let found = null
   const visit = item => {
     if (found !== null || item === null || item === undefined || typeof item !== 'object') return
@@ -1966,7 +2071,7 @@ function findComponent(value, name) {
       for (const child of item) visit(child)
       return
     }
-    if (typeof item.type === 'function' && item.type.name === name) {
+    if (matches(item)) {
       found = item
       return
     }
@@ -2005,6 +2110,11 @@ assert.ok(searchOf().focusTick > 0)
 
 const renderSearchPane = async () => {
   const fullTree = await snapshot()
+  const fullElements = []
+  walk(fullTree, item => fullElements.push(item))
+  const sidebarActions = fullElements.find(item => hasPaneClass(item, 'dck-sidebar-actions'))
+  const headerTools = []
+  if (sidebarActions !== undefined) walk(sidebarActions, item => { if (item.type === 'button' && hasPaneClass(item, 'dck-tool')) headerTools.push(item) })
   const node = findComponent(fullTree, 'SearchPane')
   assert.ok(node, '搜索面板应渲染 SearchPane')
   const paneTree = node.type(node.props)
@@ -2014,6 +2124,7 @@ const renderSearchPane = async () => {
     fullTree,
     paneTree,
     elements,
+    headerTools,
     byClass: name => elements.filter(item => hasPaneClass(item, name)),
     input: label => elements.find(item => item.type === 'input' && item.props['aria-label'] === label),
   }
@@ -2023,18 +2134,19 @@ let pane = await renderSearchPane()
 let paneText = textOf(pane.paneTree)
 assert.ok(pane.byClass('dck-search-pane').length === 1)
 assert.deepEqual(
-  pane.byClass('dck-tool').map(item => item.props.title),
+  pane.headerTools.map(item => item.props.title),
   ['刷新搜索', '全部展开结果', '清除结果'],
-  '顶部应有刷新、全部折叠/展开、清除三个操作',
+  '侧栏头部应有刷新、全部折叠/展开、清除三个操作',
 )
-assert.ok(pane.byClass('dck-tool').every(item => item.props.disabled === true), '无查询无结果时顶部操作应禁用')
-assert.equal(pane.byClass('dck-search-opt').length, 3)
-assert.deepEqual(pane.byClass('dck-search-opt').map(item => textOf(item)), ['Aa', 'ab', '.*'])
+assert.ok(pane.headerTools.every(item => item.props.disabled === true), '无查询无结果时侧栏头部操作应禁用')
+const toggleOpts = pane.byClass('dck-search-opt').filter(item => !hasPaneClass(item, 'dck-search-opt-filter'))
+assert.equal(toggleOpts.length, 3)
+assert.deepEqual(toggleOpts.map(item => textOf(item)), ['Aa', 'ab', '.*'])
 assert.deepEqual(
-  pane.byClass('dck-search-opt').map(item => item.props.title),
+  toggleOpts.map(item => item.props.title),
   ['区分大小写', '全字匹配', '使用正则表达式'],
 )
-assert.ok(pane.byClass('dck-search-opt').every(item => item.props['aria-pressed'] === false))
+assert.ok(toggleOpts.every(item => item.props['aria-pressed'] === false))
 {
   const query = pane.input('搜索')
   assert.ok(query, '搜索输入框应有可访问名称')
@@ -2046,7 +2158,7 @@ assert.ok(pane.byClass('dck-search-opt').every(item => item.props['aria-pressed'
   assert.equal(typeof query.props.onChange, 'function')
   assert.equal(typeof query.props.onKeyDown, 'function')
   assert.equal(pane.byClass('dck-search-toggle')[0].props['aria-expanded'], false)
-  assert.equal(pane.byClass('dck-search-ellipsis')[0].props['aria-expanded'], false)
+  assert.equal(pane.byClass('dck-search-opt-filter')[0].props['aria-expanded'], false)
   assert.ok(paneText.includes('输入搜索词开始跨工作区搜索。Ctrl+Shift+F 聚焦搜索，Ctrl+Shift+H 展开替换。'))
   assert.equal(pane.input('替换'), undefined, '替换框默认折叠')
   assert.equal(pane.input('包含的文件'), undefined, '过滤区默认折叠')
@@ -2054,7 +2166,7 @@ assert.ok(pane.byClass('dck-search-opt').every(item => item.props['aria-pressed'
 }
 
 pane.byClass('dck-search-toggle')[0].props.onClick()
-pane.byClass('dck-search-ellipsis')[0].props.onClick()
+pane.byClass('dck-search-opt-filter')[0].props.onClick()
 assert.equal(searchOf().showReplace, true, '点击小箭头应展开替换框')
 assert.equal(searchOf().showFilters, true, '点击 ⋯ 应展开文件过滤区')
 controller.toggleSearchOption('caseSensitive')
@@ -2068,12 +2180,13 @@ savedTexts.set(fileKey('ws-a', 'src/search-disk2.txt'), 'alpha needle alpha\n')
 
 pane = await renderSearchPane()
 paneText = textOf(pane.paneTree)
+const openToggleOpts = pane.byClass('dck-search-opt').filter(item => !hasPaneClass(item, 'dck-search-opt-filter'))
 assert.deepEqual(
-  pane.byClass('dck-search-opt').map(item => textOf(item)),
+  openToggleOpts.map(item => textOf(item)),
   ['Aa', 'ab', '.*', 'AB'],
   '替换框应提供保留大小写开关',
 )
-assert.deepEqual(pane.byClass('dck-search-opt').map(item => item.props['aria-pressed']), [true, false, false, true])
+assert.deepEqual(openToggleOpts.map(item => item.props['aria-pressed']), [true, false, false, true])
 {
   const replaceInput = pane.input('替换')
   assert.ok(replaceInput)
@@ -2082,8 +2195,8 @@ assert.deepEqual(pane.byClass('dck-search-opt').map(item => item.props['aria-pre
   assert.equal(replaceInput.props.value, 'pin')
   const replaceAll = pane.byClass('dck-search-replace-all')[0]
   assert.ok(replaceAll, '替换行右侧应提供全部替换按钮')
-  assert.equal(replaceAll.props.title, '全部替换（Replace All）')
-  assert.equal(replaceAll.props['aria-label'], '全部替换（Replace All）')
+  assert.equal(replaceAll.props.title, '全部替换')
+  assert.equal(replaceAll.props['aria-label'], '全部替换')
   assert.equal(replaceAll.props.disabled, true, '没有结果时全部替换应禁用')
   const include = pane.input('包含的文件')
   const exclude = pane.input('排除的文件')
@@ -2113,7 +2226,7 @@ assert.equal(pane.byClass('dck-search-workspace-toggle').length, 1)
 assert.ok(textOf(pane.byClass('dck-search-workspace-toggle')[0]).includes('Alpha'))
 assert.equal(pane.byClass('dck-search-workspace-toggle')[0].props['aria-expanded'], true)
 assert.deepEqual(pane.byClass('dck-search-file-name').map(item => textOf(item)), ['search-disk.txt', 'search-disk2.txt'])
-assert.deepEqual(pane.byClass('dck-search-file-path').map(item => textOf(item)), ['src/search-disk.txt', 'src/search-disk2.txt'])
+assert.deepEqual(pane.byClass('dck-search-file-path').map(item => textOf(item)), ['src', 'src'])
 assert.deepEqual(pane.byClass('dck-search-badge').map(item => textOf(item)), ['2', '1', '1'])
 assert.equal(pane.byClass('dck-search-file-toggle').length, 2)
 assert.ok(pane.byClass('dck-search-file-toggle').every(item => item.props['aria-expanded'] === false), '文件分组默认折叠')
@@ -2126,7 +2239,7 @@ pane.byClass('dck-search-file-toggle')[0].props.onClick()
 pane = await renderSearchPane()
 assert.equal(searchOf().collapsedFiles[fileKey('ws-a', 'src/search-disk.txt')], false)
 assert.equal(pane.byClass('dck-search-match-row').length, 1)
-assert.equal(pane.byClass('dck-tool')[1].props.title, '全部折叠结果', '存在展开的分组时顶部按钮应变为全部折叠')
+assert.equal(pane.headerTools[1].props.title, '全部折叠结果', '存在展开的分组时顶部按钮应变为全部折叠')
 {
   const match = pane.byClass('dck-search-match')[0]
   assert.equal(match.props.title, 'src/search-disk.txt:1')
@@ -2154,14 +2267,16 @@ let confirmTree = await snapshot()
   walk(dialogNode.type(dialogNode.props), item => dialogElements.push(item))
   const modal = dialogElements.find(item => item.props?.role === 'dialog')
   assert.equal(modal.props['aria-modal'], 'true')
-  assert.equal(modal.props['aria-labelledby'], 'dck-replace-title')
-  assert.ok(textOf(dialogElements.find(item => item.props?.id === 'dck-replace-title')).includes('确认全部替换？'))
-  assert.ok(textOf(dialogElements.find(item => item.props?.id === 'dck-replace-text')).includes('将修改 2 个文件中的 2 处匹配。'))
-  const buttons = dialogElements.filter(item => item.type === 'button')
-  assert.deepEqual(buttons.map(item => textOf(item)), ['取消', '全部替换（Replace All）'])
-  assert.ok(buttons.every(item => item.props.disabled === false))
-  assert.ok(buttons[0].props.ref, '取消按钮应在挂载后接收初始焦点')
-  assert.equal(buttons[0].props.autoFocus, undefined)
+  assert.equal(modal.props['aria-label'], '确认全部替换？')
+  assert.ok(textOf(modal).includes('确认全部替换？'))
+  assert.ok(textOf(modal).includes('将修改 2 个文件中的 2 处匹配。'))
+  const actionsWrap = dialogElements.find(item => hasPaneClass(item, 'dck-modal-actions'))
+  const actionButtons = []
+  walk(actionsWrap, item => { if (item.type === 'button') actionButtons.push(item) })
+  assert.deepEqual(actionButtons.map(item => textOf(item)), ['取消', '全部替换'])
+  assert.ok(actionButtons.every(item => item.props.disabled === false))
+  assert.equal(actionButtons[0].props['data-modal-autofocus'], '', '取消按钮应标记初始聚焦')
+  assert.equal(actionButtons[0].props.autoFocus, undefined)
   assert.equal(dialogElements.find(item => hasPaneClass(item, 'dck-mask')).props.role, 'presentation')
 }
 {
@@ -2187,7 +2302,7 @@ confirmTree = await snapshot()
   const dialogNode = findComponent(confirmTree, 'ReplaceConfirmDialog')
   const dialogElements = []
   walk(dialogNode.type(dialogNode.props), item => dialogElements.push(item))
-  const confirmButton = dialogElements.find(item => item.type === 'button' && textOf(item) === '全部替换（Replace All）')
+  const confirmButton = dialogElements.find(item => item.type === 'button' && textOf(item) === '全部替换')
   confirmButton.props.onClick()
 }
 await settle()
@@ -2355,15 +2470,15 @@ controller.clearSearchResults()
   treeNow = await getTree()
   assert.ok(treeNow.elements.some(item => item.type === 'button' && hasPaneClass(item, 'dck-row-context') && item.props.title === 'notes.txt'), '右键目标行应有视觉高亮')
   assert.ok(treeNow.elements.some(item => item.type === 'button' && hasPaneClass(item, 'dck-row-active') && item.props.title === 'work/keep.js'), '活动标签的视觉状态应保留')
-  const fileMenuItems = treeNow.byClass('dck-context-item')
+  const fileMenuItems = treeNow.byClass('dck-menu-item')
   assert.deepEqual(
-    treeNow.byClass('dck-context-label').map(textOf),
+    treeNow.byClass('dck-menu-label').map(textOf),
     ['打开', '复制路径', '复制相对路径', '重命名', '删除', '在文件资源管理器中显示', '使用外部编辑器打开'],
   )
-  assert.deepEqual(treeNow.byClass('dck-context-shortcut').map(textOf), ['F2', 'Delete'])
-  assert.ok(hasPaneClass(fileMenuItems.find(item => textOf(item).startsWith('删除')), 'dck-context-danger'), '删除应为危险操作样式')
+  assert.deepEqual(treeNow.byClass('dck-menu-shortcut').map(textOf), ['F2', 'Delete'])
+  assert.ok(hasPaneClass(fileMenuItems.find(item => textOf(item).startsWith('删除')), 'dck-menu-danger'), '删除应为危险操作样式')
   {
-    const surface = treeNow.byClass('dck-context-surface')[0]
+    const surface = treeNow.byClass('dck-menu-surface')[0]
     assert.ok(surface, '原生 Menu 不可用时应渲染对齐 source-control 的兜底浮层')
     assert.equal(surface.props.role, 'menu')
     const left = Number.parseFloat(surface.props.style.left)
@@ -2383,17 +2498,17 @@ controller.clearSearchResults()
 
   controller.openTreeContextMenu(nodeC(''), { x: 500, y: 300 })
   treeNow = await getTree()
-  let items = treeNow.byClass('dck-context-label').map(textOf)
+  let items = treeNow.byClass('dck-menu-label').map(textOf)
   assert.deepEqual(items, ['新建文件', '新建文件夹', '在此工作区中查找', '复制路径', '在文件资源管理器中显示', '刷新此工作区', '折叠全部子目录'])
   assert.equal(items.includes('重命名') || items.includes('删除'), false, '工作区根禁止重命名与删除')
-  assert.equal(treeNow.byClass('dck-context-shortcut').length, 0)
+  assert.equal(treeNow.byClass('dck-menu-shortcut').length, 0)
   controller.closeTreeContextMenu()
 
   controller.openTreeContextMenu(nodeC('work'), { x: 500, y: 300 })
   treeNow = await getTree()
-  items = treeNow.byClass('dck-context-label').map(textOf)
+  items = treeNow.byClass('dck-menu-label').map(textOf)
   assert.deepEqual(items, ['新建文件', '新建文件夹', '在此文件夹中查找', '复制路径', '复制相对路径', '重命名', '删除', '在文件资源管理器中显示'])
-  assert.deepEqual(treeNow.byClass('dck-context-shortcut').map(textOf), ['F2', 'Delete'])
+  assert.deepEqual(treeNow.byClass('dck-menu-shortcut').map(textOf), ['F2', 'Delete'])
   controller.closeTreeContextMenu()
 
   // 行内快捷键 F2 / Delete，以及工作区根的禁用保护。
@@ -2558,8 +2673,8 @@ controller.clearSearchResults()
   } finally {
     delete globalThis.navigator
   }
-  assert.ok(stateOf().fileNotice.includes('已复制路径'))
-  assert.equal(stateOf().fileNoticeTone, 'success')
+  assert.ok(stateOf().toasts.at(-1)?.text.includes('已复制路径'))
+  assert.equal(stateOf().toasts.at(-1)?.tone, 'success')
   await controller.revealTreeNode({ workspaceId: 'ws-c', path: 'work/notes.txt' })
   assert.equal(calls.at(-1).action, 'revealPath')
   assert.deepEqual(calls.at(-1).payload, { workspaceId: 'ws-c', relativePath: 'work/notes.txt' })
@@ -2682,7 +2797,7 @@ controller.clearSearchResults()
   assert.equal(manager.getRawText(movedFormatId), null)
   assert.equal(nodeC('work/helpers/format.ts'), undefined)
   assert.equal(stateOf().treeFocusRequest.relativePath, 'work/helpers', '删除成功后应聚焦父文件夹行')
-  assert.ok(stateOf().fileNotice.includes('回收站'))
+  assert.ok(stateOf().toasts.at(-1)?.text.includes('回收站'))
   const deleteCalls = calls.filter(entry => entry.action === 'listDirectory').slice(listCallsBeforeDelete)
   assert.deepEqual(deleteCalls.map(entry => entry.payload.path), ['work/helpers'], '删除只能局部刷新父目录')
 
@@ -2708,12 +2823,12 @@ controller.clearSearchResults()
   assert.equal(directories.has(fileKey('ws-c', 'work/nested')), false)
   assert.equal(files.has(fileKey('ws-c', 'work/nested/deep.txt')), false)
   assert.equal(nodeC('work/nested'), undefined)
-  assert.ok(stateOf().fileNotice.includes('永久删除'))
+  assert.ok(stateOf().toasts.at(-1)?.text.includes('永久删除'))
   const permanentCalls = calls.filter(entry => entry.action === 'listDirectory').slice(listCallsBeforePermanent)
   assert.deepEqual(permanentCalls.map(entry => entry.payload.path), ['work'])
   fakeTrashSupported = true
 
-  // 外部编辑器设置弹层：手动路径校验与持久化。
+  // 外部工具设置弹层：预设枚举单选与持久化（拒绝任意路径输入）。
   fakeDetectedEditors = [
     { id: 'vscode', label: 'Visual Studio Code', executable: 'C:\\Program Files\\Microsoft VS Code\\Code.exe' },
   ]
@@ -2726,29 +2841,21 @@ controller.clearSearchResults()
   modal = treeNow.elements.find(item => item.props?.role === 'dialog')
   assert.ok(modal)
   const settingsText = textOf(modal)
-  assert.ok(settingsText.includes('CodeKit 设置'))
+  assert.ok(settingsText.includes('外部工具设置'))
   assert.ok(settingsText.includes('Visual Studio Code'))
-  let settingsInput = treeNow.elements.find(item => item.type === 'input' && hasPaneClass(item, 'dck-settings-input'))
-  assert.ok(settingsInput)
-  settingsInput.props.onChange({ target: { value: 'bad-editor-path' } })
-  const settingsSave = treeNow.elements.find(item => item.type === 'button' && textOf(item) === '保存')
-  settingsSave.props.onClick()
-  await settle()
-  assert.equal(stateOf().editorSettings.open, true, '无效路径不得保存并关闭设置')
-  assert.match(stateOf().editorSettings.error, /外部编辑器路径无效/)
-  settingsInput = (await getTree()).elements.find(item => item.type === 'input' && hasPaneClass(item, 'dck-settings-input'))
-  settingsInput.props.onChange({ target: { value: 'C:\\Tools\\My Editor.exe' } })
-  const validSave = (await getTree()).elements.find(item => item.type === 'button' && textOf(item) === '保存')
-  validSave.props.onClick()
-  await settle()
-  assert.equal(stateOf().editorSettings.open, false)
-  assert.equal(stateOf().editorSettings.path, 'C:\\Tools\\My Editor.exe')
-  assert.equal(stateOf().editorSettings.error, null)
-  assert.equal(storage.get('dsh-codekit.external-editor'), 'C:\\Tools\\My Editor.exe')
-  assert.ok(stateOf().fileNotice.includes('已保存'))
+  assert.equal(treeNow.elements.some(item => item.type === 'input' && hasPaneClass(item, 'dck-settings-input')), false, '设置弹层不得包含任意路径输入框')
+  const vscodeRadio = treeNow.elements.find(item => item.props?.role === 'radio' && textOf(item).includes('Visual Studio Code') && !textOf(item).includes('Insiders'))
+  assert.ok(vscodeRadio, '应提供 VS Code 预设单选项')
+  vscodeRadio.props.onClick()
+  assert.equal(stateOf().editorSettings.preference, 'vscode')
+  assert.equal(storage.get('dsh-codekit.external-editor-pref'), 'vscode')
+  assert.ok(stateOf().toasts.at(-1)?.text.includes('已保存'))
   assert.equal(await controller.openExternalEditor({ workspaceId: 'ws-c', path: 'notes.txt' }), true)
   assert.equal(calls.at(-1).action, 'openExternal')
-  assert.equal(calls.at(-1).payload.editorPath, 'C:\\Tools\\My Editor.exe')
+  assert.equal(calls.at(-1).payload.preference, 'vscode')
+  assert.equal(calls.at(-1).payload.editorPath, undefined)
+  controller.closeEditorSettings()
+  assert.equal(stateOf().editorSettings.open, false)
   fakeExternalEditorError = '未检测到可用外部编辑器'
   assert.equal(await controller.openExternalEditor({ workspaceId: 'ws-c', path: 'notes.txt' }), false)
   await settle()
@@ -2756,15 +2863,7 @@ controller.clearSearchResults()
   assert.match(stateOf().editorSettings.error, /未检测到可用外部编辑器/)
   controller.closeEditorSettings()
   fakeExternalEditorError = null
-  assert.equal(stateOf().editorSettings.open, false)
-  fakeDetectedEditors = []
-  controller.openEditorSettings()
-  await settle()
-  controller.setEditorDraft('')
-  assert.equal(await controller.saveEditorSettings(), false, '没有可用编辑器时不应把空路径保存成功')
-  assert.equal(stateOf().editorSettings.open, true)
-  assert.match(stateOf().editorSettings.error, /未检测到可用外部编辑器/)
-  controller.closeEditorSettings()
+  controller.setEditorPreference('auto')
   fakeDetectedEditors = []
 
   // 创建成功但父目录刷新失败时必须明确提示，不能显示为普通成功。
@@ -2775,13 +2874,12 @@ controller.clearSearchResults()
   await settle()
   assert.ok(directories.has(fileKey('ws-c', 'work/refresh-warning-folder')))
   assert.equal(nodeC('work/refresh-warning-folder'), undefined, '刷新失败时不应伪造已出现节点')
-  assert.ok(stateOf().fileNotice.includes('目录刷新失败'))
-  assert.equal(stateOf().fileNoticeTone, 'error')
+  assert.ok(stateOf().toasts.at(-1)?.text.includes('目录刷新失败'))
+  assert.equal(stateOf().toasts.at(-1)?.tone, 'error')
   treeNow = await getTree()
-  const refreshNotice = treeNow.elements.find(item => hasPaneClass(item, 'dck-file-notice'))
+  const refreshNotice = treeNow.elements.find(item => hasPaneClass(item, 'dck-toast-error'))
   assert.ok(refreshNotice)
   assert.equal(refreshNotice.props.role, 'alert')
-  assert.ok(hasPaneClass(refreshNotice, 'dck-file-notice-error'))
   controller.clearFileNotice()
 
   controller.clearSearchResults()
@@ -2790,11 +2888,10 @@ controller.clearSearchResults()
   assert.equal(stateOf().tabs.length, 0)
 }
 
-assert.ok(source.includes("const key = String(event.key).toLowerCase()"), '快捷键监听应存在')
-assert.ok(source.includes('setQuickOpenOpen(true)'), 'Ctrl+P 应打开 Quick Open 面板')
-assert.ok(source.includes("require.async('./client.quickopen.js')"), 'Quick Open 打分器应按需加载')
-assert.ok(source.includes("key !== 'p' && key !== 's'"), 'Ctrl+P 与 Ctrl+S 应走同一快捷键入口')
-assert.ok(source.includes("require('@deepseek-ai/dsh-client-ui-primitives/client')"), '文件树右键菜单应优先复用 DSH 原生 primitives')
+assert.ok(source.includes("require.async('./client.panel.js')"), '入口壳应懒加载 client.panel.js')
+assert.ok(source.includes("require('@deepseek-ai/dsh-client-ui-primitives/client')"), '入口壳应优先复用 DSH 原生 primitives')
+assert.ok(panelSource.includes('./client.quickopen.js'), 'Quick Open 打分器应按需加载')
+assert.ok(panelSource.includes('addEventListener("keydown"'), '快捷键监听应存在')
 
 controller.dispose()
 controller.dispose()
@@ -2804,8 +2901,9 @@ controller.dispose()
 // 第二个独立实例：用带 effect/ref 的最小 Hook 运行器验证快捷键真的注册并聚焦输入框。
 const keyListeners = new Map()
 const storage2 = new Map(storage)
+const loadedChunks2 = new Map()
 const fakeWindow2 = {
-  __ModuleLoader__: { load(spec) { captured = spec } },
+  __ModuleLoader__: { load(spec) { loadedChunks2.set(spec.chunk ?? spec.id, spec) } },
   localStorage: {
     getItem(key) { return storage2.has(key) ? storage2.get(key) : null },
     setItem(key, value) { storage2.set(key, String(value)) },
@@ -2847,6 +2945,9 @@ const harnessReact = {
     if (hookState.hooks[index] === undefined) hookState.hooks[index] = { current: initial }
     return hookState.hooks[index]
   },
+  useMemo(factory) {
+    return factory()
+  },
   useEffect(effect, deps) {
     const index = hookCursor++
     const previous = hookState.hooks[index]
@@ -2873,7 +2974,20 @@ const run2 = new Function(
   'clearInterval',
   `${source}\n//# sourceURL=client-keyboard-test.js`,
 )
+const runPanel2 = new Function(
+  'window',
+  'document',
+  'fetch',
+  'setTimeout',
+  'clearTimeout',
+  'setInterval',
+  'clearInterval',
+  `${panelSource}\n//# sourceURL=client-panel-keyboard-test.js`,
+)
 run2(fakeWindow2, fakeDocument, fakeFetch, setTimeout, clearTimeout, setInterval, clearInterval)
+runPanel2(fakeWindow2, fakeDocument, fakeFetch, setTimeout, clearTimeout, setInterval, clearInterval)
+const shellChunk2 = loadedChunks2.get('@lumiacgn/dsh-codekit')
+const panelChunk2 = loadedChunks2.get('client.panel.js')
 const fakeEditorRuntime2 = makeFakeEditorRuntime()
 const quickOpenChunkRequests = []
 const quickOpenRegistrations = []
@@ -2890,13 +3004,18 @@ const fakeQuickOpenRuntime = quickOpenRegistrations[0].factory(() => {
 })
 const fakeRequire2 = id => (id === 'react' ? harnessReact : {})
 fakeRequire2.async = async specifier => {
+  if (specifier === './client.panel.js') {
+    return panelChunk2.factory(() => {
+      throw new Error('panel 不应直接 require 外部包')
+    })
+  }
   quickOpenChunkRequests.push(specifier)
   if (specifier === './client.editor.js') return fakeEditorRuntime2
   if (specifier === './client.quickopen.js') return fakeQuickOpenRuntime
   if (specifier === './client.search.js') return builtSearchRuntime
   throw new Error(`unexpected chunk ${specifier}`)
 }
-const plugin2 = captured.factory(fakeRequire2)
+const plugin2 = shellChunk2.factory(fakeRequire2)
 const registrations2 = []
 let activeDictionary2 = zhDictionary
 plugin2.apply({
@@ -2919,7 +3038,9 @@ plugin2.apply({
 })
 const main2 = registrations2.find(item => item.options.name === 'main')
 const face2 = main2.options.inject()
-const controller2 = face2.codekit
+const panelRuntime2 = await face2.codekitLoader.ensure()
+const controller2 = panelRuntime2.controller
+const renderCodekit2 = () => panelRuntime2.CodekitPanel({ codekit: controller2, codekitLocale: face2.codekitLoader.locale })
 const stateOf2 = controller2.getState
 await controller2.boot()
 await controller2.openFile(indexNode)
@@ -2931,7 +3052,7 @@ assert.equal(controller2.getState().files[fileKey('ws-a', 'src/index.js')].dirty
 hookState = { hooks: [] }
 hookCursor = 0
 pendingEffects = []
-const rendered = main2.Component({ ...face2 })
+const rendered = renderCodekit2()
 const refAssignments = []
 const assignRefs = value => {
   if (value === null || value === undefined || typeof value !== 'object') return
@@ -2981,7 +3102,7 @@ const findPaletteNode = tree => {
       for (const item of value) visit(item)
       return
     }
-    if (typeof value.type === 'function' && value.type.name === 'QuickOpenPalette') {
+    if (typeof value.type === 'function' && (value.type.name === 'QuickOpenPalette' || (typeof value.props?.loadRuntime === 'function' && value.props?.inputRef !== undefined))) {
       found = value
       return
     }
@@ -3001,7 +3122,7 @@ assert.equal(prevented, true, 'Ctrl+P 应阻止浏览器默认打印行为')
 assert.equal(focusLog.length, 0, 'Ctrl+P 应先打开悬浮面板，由面板挂载后聚焦输入框')
 hookCursor = 0
 pendingEffects = []
-let treeWithPalette = main2.Component({ ...face2 })
+let treeWithPalette = renderCodekit2()
 let paletteNode = findPaletteNode(treeWithPalette)
 assert.ok(paletteNode, 'Ctrl+P 应渲染 QuickOpenPalette')
 const findQuickTrigger = tree => {
@@ -3095,20 +3216,20 @@ assert.deepEqual(focusLog, ['focus', 'select'])
 paletteNode.props.onClose()
 hookCursor = 0
 pendingEffects = []
-treeWithPalette = main2.Component({ ...face2 })
+treeWithPalette = renderCodekit2()
 assert.equal(findPaletteNode(treeWithPalette), null, '关闭后应卸载 QuickOpenPalette')
 const triggerClosed = findQuickTrigger(treeWithPalette)
 assert.equal(triggerClosed.props['aria-expanded'], false)
 triggerClosed.props.onClick()
 hookCursor = 0
 pendingEffects = []
-treeWithPalette = main2.Component({ ...face2 })
+treeWithPalette = renderCodekit2()
 paletteNode = findPaletteNode(treeWithPalette)
 assert.ok(paletteNode, '点击顶部快速搜索框应打开 QuickOpenPalette')
 paletteNode.props.onClose()
 hookCursor = 0
 pendingEffects = []
-main2.Component({ ...face2 })
+renderCodekit2()
 
 prevented = false
 focusLog.length = 0
@@ -3349,7 +3470,7 @@ controller2.closeTab(fileKey('ws-a', 'src/index.js'))
 assert.notEqual(stateOf2().pendingClose, null)
 hookCursor = 0
 pendingEffects = []
-const modalTree = main2.Component({ ...face2 })
+const modalTree = renderCodekit2()
 const savesBeforeModal = calls.filter(entry => entry.action === 'saveFile').length
 prevented = false
 focusLog.length = 0
@@ -3373,7 +3494,7 @@ const findModalNode = value => {
     return
   }
   if (typeof value !== 'object') return
-  if (typeof value.type === 'function' && value.type.name === 'UnsavedCloseDialog') {
+  if (typeof value.type === 'function' && (value.type.name === 'UnsavedCloseDialog' || (value.props?.pending !== undefined && value.props?.tabs !== undefined && value.props?.files !== undefined))) {
     modalNode = value
     return
   }
@@ -3405,13 +3526,19 @@ const discardFocusMock = {
   },
 }
 fakeDocument.activeElement = previousFocusMock
-const modalKeyListenersBefore = (keyListeners.get('keydown:false') ?? []).length
+const modalKeyListenersBefore = (docKeyListeners.get('keydown:true') ?? []).length
 hookState = { hooks: [] }
 hookCursor = 0
 pendingEffects = []
-const dialogTree = modalNode.type(modalNode.props)
+const renderDialogWithHooks = node => {
+  const out = node.type({ ...node.props, children: node.children })
+  if (out !== null && typeof out === 'object' && typeof out.type === 'function') {
+    return renderDialogWithHooks(out)
+  }
+  return out
+}
+const dialogTree = renderDialogWithHooks(modalNode)
 let modalRef = null
-let cancelRef = null
 let discardButtonNode = null
 const visitDialog = value => {
   if (value === null || value === undefined || typeof value !== 'object') return
@@ -3421,15 +3548,17 @@ const visitDialog = value => {
   }
   if (value.props?.ref !== null && typeof value.props?.ref === 'object') {
     if (String(value.props.className ?? '').split(/\s+/u).includes('dck-modal')) modalRef = value.props.ref
-    if (value.type === 'button' && textOf(value) === '取消') cancelRef = value.props.ref
   }
   if (value.type === 'button' && textOf(value) === '不保存并关闭') discardButtonNode = value
   for (const child of value.children ?? []) visitDialog(child)
 }
 visitDialog(dialogTree)
-assert.ok(modalRef && cancelRef && discardButtonNode, '确认框应暴露模态、取消和丢弃节点')
+assert.ok(modalRef && discardButtonNode, '确认框应暴露模态和丢弃节点')
 assert.equal(discardButtonNode.props.disabled, false, '普通未保存确认允许丢弃')
 const modalMock = {
+  querySelector(selector) {
+    return selector === '[data-modal-autofocus]' ? cancelFocusMock : null
+  },
   querySelectorAll() {
     return [cancelFocusMock, discardFocusMock]
   },
@@ -3438,22 +3567,21 @@ const modalMock = {
   },
 }
 modalRef.current = modalMock
-cancelRef.current = cancelFocusMock
 for (const { index, effect } of pendingEffects) {
   const cleanup = effect()
   hookState.hooks[index].cleanup = cleanup
 }
 assert.deepEqual(focusTrapLog, ['cancel'], '确认框挂载后应把初始焦点放在取消按钮')
 assert.equal(fakeDocument.activeElement, cancelFocusMock)
-const modalKeydownHandlers = (keyListeners.get('keydown:false') ?? []).slice(modalKeyListenersBefore)
+const modalKeydownHandlers = (docKeyListeners.get('keydown:true') ?? []).slice(modalKeyListenersBefore)
 assert.equal(modalKeydownHandlers.length, 1, '确认框应注册一个键盘处理函数')
 const sendModalKey = (key, shiftKey = false) => {
   let modalPrevented = false
   modalKeydownHandlers[0]({ key, shiftKey, preventDefault() { modalPrevented = true } })
   return modalPrevented
 }
-assert.equal(sendModalKey('Tab'), true)
-assert.equal(fakeDocument.activeElement, discardFocusMock, 'Tab 应从取消按钮移到另一个模态按钮')
+assert.equal(sendModalKey('Tab'), false, '模态内部非边界 Tab 交给浏览器自然流转')
+fakeDocument.activeElement = discardFocusMock
 assert.equal(sendModalKey('Tab'), true)
 assert.equal(fakeDocument.activeElement, cancelFocusMock, 'Tab 到末尾应循环回取消按钮')
 assert.equal(sendModalKey('Tab', true), true)
@@ -3471,7 +3599,7 @@ for (const hook of hookState.hooks) {
 }
 assert.equal(focusTrapLog.at(-1), 'previous', '取消确认后应把焦点还给触发元素')
 assert.equal(fakeDocument.activeElement, previousFocusMock)
-assert.equal((keyListeners.get('keydown:false') ?? []).length, modalKeyListenersBefore, '确认框卸载应移除键盘监听')
+assert.equal((docKeyListeners.get('keydown:true') ?? []).length, modalKeyListenersBefore, '确认框卸载应移除键盘监听')
 
 // ------------------------------------------------------------ 搜索快捷键、聚焦与替换确认框
 
@@ -3481,7 +3609,7 @@ pendingEffects = []
 const renderMain2 = () => {
   hookCursor = 0
   pendingEffects = []
-  const tree = main2.Component({ ...face2 })
+  const tree = renderCodekit2()
   return { tree, effects: pendingEffects }
 }
 const flushMainEffects = effects => {
@@ -3657,13 +3785,12 @@ const replaceConfirmFocusMock = {
   },
 }
 fakeDocument.activeElement = replaceDialogPreviousFocus
-const replaceDialogKeyListenersBefore = (keyListeners.get('keydown:false') ?? []).length
+const replaceDialogKeyListenersBefore = (docKeyListeners.get('keydown:true') ?? []).length
 hookState = { hooks: [] }
 hookCursor = 0
 pendingEffects = []
-const replaceDialogTree = replaceDialogNode.type(replaceDialogNode.props)
+const replaceDialogTree = renderDialogWithHooks(replaceDialogNode)
 let replaceModalRef = null
-let replaceCancelRef = null
 let replaceConfirmButton = null
 const visitReplaceDialog = value => {
   if (value === null || value === undefined || typeof value !== 'object') return
@@ -3673,17 +3800,16 @@ const visitReplaceDialog = value => {
   }
   if (value.props?.ref !== null && typeof value.props?.ref === 'object') {
     if (String(value.props.className ?? '').split(/\s+/u).includes('dck-modal')) replaceModalRef = value.props.ref
-    if (value.type === 'button' && textOf(value) === '取消') replaceCancelRef = value.props.ref
   }
-  if (value.type === 'button' && textOf(value) === '全部替换（Replace All）') replaceConfirmButton = value
+  if (value.type === 'button' && textOf(value) === '全部替换') replaceConfirmButton = value
   for (const child of value.children ?? []) visitReplaceDialog(child)
 }
 visitReplaceDialog(replaceDialogTree)
-assert.ok(replaceModalRef && replaceCancelRef && replaceConfirmButton, '确认框应暴露模态、取消与确认节点')
+assert.ok(replaceModalRef && replaceConfirmButton, '确认框应暴露模态与确认节点')
 replaceModalRef.current = {
+  querySelector(selector) { return selector === '[data-modal-autofocus]' ? replaceCancelFocusMock : null },
   querySelectorAll() { return [replaceCancelFocusMock, replaceConfirmFocusMock] },
 }
-replaceCancelRef.current = replaceCancelFocusMock
 const replaceDialogState = hookState
 for (const { index, effect } of pendingEffects) {
   const cleanup = effect()
@@ -3691,15 +3817,15 @@ for (const { index, effect } of pendingEffects) {
 }
 assert.deepEqual(replaceDialogFocusLog, ['cancel'], '全部替换确认框应把初始焦点放在取消按钮')
 assert.equal(fakeDocument.activeElement, replaceCancelFocusMock)
-const replaceDialogKeydownHandlers = (keyListeners.get('keydown:false') ?? []).slice(replaceDialogKeyListenersBefore)
+const replaceDialogKeydownHandlers = (docKeyListeners.get('keydown:true') ?? []).slice(replaceDialogKeyListenersBefore)
 assert.equal(replaceDialogKeydownHandlers.length, 1)
 const sendReplaceDialogKey = (key, shiftKey = false) => {
   let dialogPrevented = false
-  ;(keyListeners.get('keydown:false') ?? []).at(-1)({ key, shiftKey, preventDefault() { dialogPrevented = true } })
+  ;(docKeyListeners.get('keydown:true') ?? []).at(-1)({ key, shiftKey, preventDefault() { dialogPrevented = true } })
   return dialogPrevented
 }
-assert.equal(sendReplaceDialogKey('Tab'), true)
-assert.equal(fakeDocument.activeElement, replaceConfirmFocusMock)
+assert.equal(sendReplaceDialogKey('Tab'), false, '模态内部非边界 Tab 交给浏览器自然流转')
+fakeDocument.activeElement = replaceConfirmFocusMock
 assert.equal(sendReplaceDialogKey('Tab'), true)
 assert.equal(fakeDocument.activeElement, replaceCancelFocusMock, '确认框 Tab 应循环回到取消按钮')
 assert.equal(sendReplaceDialogKey('Tab', true), true)
@@ -3725,12 +3851,15 @@ assert.equal(replaceDialogNode.props.replacing, true)
 hookState = replaceDialogState
 hookCursor = 0
 pendingEffects = []
-const replacingDialogTree = replaceDialogNode.type(replaceDialogNode.props)
+const replacingDialogTree = renderDialogWithHooks(replaceDialogNode)
 const replacingElements = []
 collectNative(replacingDialogTree, replacingElements)
-const replacingButtons = replacingElements.filter(item => item.type === 'button')
-assert.deepEqual(replacingButtons.map(item => textOf(item)), ['取消', '正在替换…'])
-assert.ok(replacingButtons.every(item => item.props.disabled === true), '替换执行期间确认框按钮应禁用')
+const replacingActions = replacingElements.find(item => hasPaneClass(item, 'dck-modal-actions'))
+const replacingButtons = []
+collectNative(replacingActions, replacingButtons)
+const actionBtns = replacingButtons.filter(item => item.type === 'button')
+assert.deepEqual(actionBtns.map(item => textOf(item)), ['取消', '正在替换…'])
+assert.ok(actionBtns.every(item => item.props.disabled === true), '替换执行期间确认框按钮应禁用')
 for (const { index, effect } of pendingEffects) {
   const cleanup = effect()
   replaceDialogState.hooks[index].cleanup = cleanup
@@ -3759,7 +3888,103 @@ assert.equal(findComponent(searchMainRender.tree, 'ReplaceConfirmDialog'), null,
 for (const hook of replaceDialogState.hooks) {
   if (typeof hook.cleanup === 'function') hook.cleanup()
 }
-assert.equal((keyListeners.get('keydown:false') ?? []).length, replaceDialogKeyListenersBefore, '确认框卸载后应移除其键盘监听')
+assert.equal((docKeyListeners.get('keydown:true') ?? []).length, replaceDialogKeyListenersBefore, '确认框卸载后应移除其键盘监听')
+
+// ------------------------------------------------------------ 本轮修复专项回归
+
+// 1. 侧边栏折叠状态持久化（PREF_SIDEBAR）
+{
+  const prevVisible = stateOf2().sidebarVisible
+  controller2.toggleSidebar()
+  assert.equal(storage2.get('dsh-codekit.sidebar-visible'), prevVisible ? '0' : '1')
+  controller2.toggleSidebar()
+  assert.equal(storage2.get('dsh-codekit.sidebar-visible'), prevVisible ? '1' : '0')
+}
+
+// 2. ignoreSearchMatch 后按精确 matches 替换，不误改被忽略项
+{
+  savedTexts.set(fileKey('ws-a', 'src/search-disk.txt'), 'needle one\nneedle two\n')
+  savedTexts.set(fileKey('ws-a', 'src/search-disk2.txt'), 'alpha needle alpha\n')
+  controller2.setSearchField('query', 'needle')
+  controller2.setSearchField('replacement', 'pin')
+  await controller2.runSearch()
+  const targetFile = stateOf2().search.groups.flatMap(group => group.files).find(file => file.relativePath === 'src/search-disk.txt')
+  assert.ok(targetFile && targetFile.matches.length === 2)
+  controller2.ignoreSearchMatch(targetFile.matches[0].id)
+  const updatedFile = stateOf2().search.groups.flatMap(group => group.files).find(file => file.id === targetFile.id)
+  assert.ok(updatedFile && updatedFile.matches.length === 1)
+  await controller2.replaceSearchFile(updatedFile)
+  assert.equal(
+    savedTexts.get(fileKey('ws-a', 'src/search-disk.txt')),
+    'needle one\npin two\n',
+    '忽略第 1 条后替换文件全部匹配时，第 1 条不得被替换',
+  )
+}
+
+// 3. confirmReplaceAll 部分失败时保留失败文件在结果中，并清除已成功文件
+{
+  savedTexts.set(fileKey('ws-a', 'src/search-disk.txt'), 'needle one\n')
+  savedTexts.set(fileKey('ws-a', 'src/search-disk2.txt'), 'alpha needle alpha\n')
+  controller2.setSearchField('query', 'needle')
+  controller2.setSearchField('replacement', 'pin')
+  await controller2.runSearch()
+  replaceSearchFailPaths.add('src/search-disk2.txt')
+  try {
+    await controller2.requestReplaceAll()
+    await controller2.confirmReplaceAll()
+  } finally {
+    replaceSearchFailPaths.delete('src/search-disk2.txt')
+  }
+  assert.equal(savedTexts.get(fileKey('ws-a', 'src/search-disk.txt')), 'pin one\n')
+  assert.equal(savedTexts.get(fileKey('ws-a', 'src/search-disk2.txt')), 'alpha needle alpha\n')
+  const remaining = stateOf2().search.groups.flatMap(group => group.files).map(file => file.relativePath)
+  assert.deepEqual(remaining, ['src/search-disk2.txt'], '部分失败时仅应保留失败文件')
+}
+
+// 4. cancelActiveSearch 不应清除活跃的 Toast 定时器
+{
+  controller2.clearFileNotice()
+  controller2.setEditorPreference('auto')
+  assert.ok(stateOf2().toasts.length > 0)
+  const toastId = stateOf2().toasts.at(-1).id
+  controller2.setSearchField('query', 'needle')
+  await controller2.runSearch()
+  assert.ok(stateOf2().toasts.some(item => item.id === toastId), '取消搜索不得误删 Toast')
+  controller2.clearFileNotice()
+}
+
+// 5. savingCount > 0 时阻止 confirmDelete()
+{
+  const savingFileId = fileKey('ws-a', 'src/index.js')
+  manager2.type(savingFileId, 'saving before delete\n')
+  let releaseDeleteSave = null
+  saveHold = { promise: new Promise(resolve => { releaseDeleteSave = resolve }) }
+  const savePromise = controller2.saveTab(savingFileId)
+  await settle()
+  assert.equal(stateOf2().files[savingFileId].saving, true)
+  await controller2.requestDeleteEntry({ workspaceId: 'ws-a', path: 'src/index.js', name: 'index.js', kind: 'file' })
+  assert.equal(stateOf2().pendingDelete.savingCount, 1)
+  const deleteCallsBefore = calls.filter(entry => entry.action === 'deleteEntry').length
+  await controller2.confirmDelete()
+  assert.equal(calls.filter(entry => entry.action === 'deleteEntry').length, deleteCallsBefore, '保存中不得发出 deleteEntry 请求')
+  releaseDeleteSave()
+  await savePromise
+  controller2.cancelDelete()
+}
+
+// 6. 文件夹重命名与删除同步更新/清除 search.scopePathPrefix
+{
+  await controller2.searchInFolder({ workspaceId: 'ws-c', path: 'work', kind: 'folder' })
+  assert.equal(stateOf2().search.scopePathPrefix, 'work/')
+  controller2.beginRenameInline({ workspaceId: 'ws-c', path: 'work', name: 'work', kind: 'folder' })
+  controller2.setInlineEditValue('work-renamed')
+  assert.equal(await controller2.confirmInlineEdit(), true)
+  assert.equal(stateOf2().search.scopePathPrefix, 'work-renamed/', '文件夹重命名后应同步搜索范围前缀')
+  await controller2.requestDeleteEntry({ workspaceId: 'ws-c', path: 'work-renamed', name: 'work-renamed', kind: 'folder' })
+  await controller2.confirmDelete()
+  assert.equal(stateOf2().search.scopeWorkspaceId, null, '删除搜索范围目录后应清空 scopeWorkspaceId')
+  assert.equal(stateOf2().search.scopePathPrefix, '', '删除搜索范围目录后应清空 scopePathPrefix')
+}
 
 controller2.dispose()
 

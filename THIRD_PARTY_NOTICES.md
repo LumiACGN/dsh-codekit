@@ -11,7 +11,7 @@ not distributed in this package.
   `@codemirror/lang-less`, `@codemirror/lang-markdown`, `@codemirror/lang-php`,
   `@codemirror/lang-python`, `@codemirror/lang-sass`, `@codemirror/lang-sql`,
   `@codemirror/lang-vue`, `@codemirror/lang-xml`, `@codemirror/lang-yaml`,
-  `@codemirror/language`, `@codemirror/legacy-modes`, `@codemirror/lint`,
+  `@codemirror/language`, `@codemirror/legacy-modes`,
   `@codemirror/search`, `@codemirror/state`, `@codemirror/view`
 - `@lezer/common`, `@lezer/highlight`, `@lezer/lr`, and the Lezer parser
   grammars bundled with the language packages above

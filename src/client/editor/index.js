@@ -34,24 +34,18 @@ import { indentationMarkers } from '@replit/codemirror-indentation-markers'
 
 import * as cmState from '@codemirror/state'
 import * as cmView from '@codemirror/view'
-import * as cmCommands from '@codemirror/commands'
 import * as cmLanguage from '@codemirror/language'
-import * as cmSearch from '@codemirror/search'
 import * as cmAutocomplete from '@codemirror/autocomplete'
-import * as cmLint from '@codemirror/lint'
 import * as lezerHighlight from '@lezer/highlight'
 import * as lezerCommon from '@lezer/common'
 import * as lezerLr from '@lezer/lr'
 
-/** 语言分片可以同步共享的 CodeMirror / Lezer 运行时。 */
+/** 语言分片实际引用的 CodeMirror / Lezer 共享运行时（已移除未使用的 lint / commands / search）。 */
 export const shared = {
   '@codemirror/state': cmState,
   '@codemirror/view': cmView,
-  '@codemirror/commands': cmCommands,
   '@codemirror/language': cmLanguage,
-  '@codemirror/search': cmSearch,
   '@codemirror/autocomplete': cmAutocomplete,
-  '@codemirror/lint': cmLint,
   '@lezer/highlight': lezerHighlight,
   '@lezer/common': lezerCommon,
   '@lezer/lr': lezerLr,
@@ -248,152 +242,176 @@ export async function loadLanguageSupport(filePath, loadChunk, cache = new Map()
 
 // ---------------------------------------------------------------- 主题
 
-const theme = EditorView.theme({
-  '&': {
-    height: '100%',
-    backgroundColor: 'var(--dck-bg)',
-    color: 'var(--dck-text)',
-    fontSize: '11.5px',
-  },
-  '&.cm-focused': { outline: 'none' },
-  '.cm-scroller': {
-    fontFamily: 'var(--dck-mono)',
-    lineHeight: '1.55',
-    overflow: 'auto',
-    scrollbarWidth: 'thin',
-    scrollbarColor: 'var(--dck-border-strong) transparent',
-  },
-  '.cm-scroller::-webkit-scrollbar': { width: '9px', height: '9px' },
-  '.cm-scroller::-webkit-scrollbar-track': { background: 'transparent' },
-  '.cm-scroller::-webkit-scrollbar-thumb': {
-    border: '2px solid transparent',
-    borderRadius: '8px',
-    backgroundColor: 'var(--dck-border-strong)',
-    backgroundClip: 'content-box',
-  },
-  '.cm-content': { padding: '8px 0 32px', caretColor: 'var(--dck-text)' },
-  '.cm-line': { padding: '0 12px 0 6px' },
-  '.cm-gutters': {
-    backgroundColor: 'var(--dck-bg)',
-    color: 'var(--dck-faint)',
-    border: 'none',
-    borderRight: '1px solid var(--dck-border)',
-  },
-  '.cm-lineNumbers .cm-gutterElement': {
-    padding: '0 8px 0 10px',
-    minWidth: '34px',
-    color: 'var(--dck-faint)',
-    fontSize: '10.5px',
-    lineHeight: '1.55',
-    fontVariantNumeric: 'tabular-nums',
-  },
-  '.cm-activeLineGutter': { backgroundColor: 'transparent', color: 'var(--dck-text)' },
-  '.cm-foldGutter .cm-gutterElement': {
-    padding: '0 2px 0 0',
-    color: 'var(--dck-faint)',
-    cursor: 'pointer',
-  },
-  '.cm-foldGutter .cm-gutterElement:hover': { color: 'var(--dck-dim)' },
-  '.cm-foldPlaceholder': {
-    margin: '0 2px',
-    padding: '0 4px',
-    border: '1px solid var(--dck-border)',
-    borderRadius: '4px',
-    backgroundColor: 'var(--dck-surface-2)',
-    color: 'var(--dck-dim)',
-  },
-  '.cm-activeLine': { backgroundColor: 'var(--dck-hover)' },
-  '.cm-cursor, .cm-dropCursor': { borderLeftColor: 'var(--dck-text)' },
-  '.cm-selectionBackground': {
-    backgroundColor: 'var(--dsw-alias-bg-multi-select, rgba(59,130,246,.2))',
-  },
-  '&.cm-focused .cm-selectionBackground': {
-    backgroundColor: 'var(--dsw-alias-bg-multi-select, rgba(59,130,246,.2))',
-  },
-  '.cm-content ::selection': {
-    backgroundColor: 'var(--dsw-alias-bg-multi-select, rgba(59,130,246,.2))',
-  },
-  '.cm-matchingBracket': {
-    backgroundColor: 'var(--dsw-alias-bg-multi-select, rgba(59,130,246,.18))',
-    outline: '1px solid var(--dck-border-strong)',
-  },
-  '.cm-nonmatchingBracket': { color: 'var(--dck-danger)' },
-  '.cm-searchMatch': {
-    backgroundColor: 'light-dark(rgba(234,179,8,.32), rgba(234,179,8,.24))',
-    outline: '1px solid light-dark(rgba(180,83,9,.45), rgba(250,204,21,.45))',
-    borderRadius: '2px',
-  },
-  '.cm-searchMatch.cm-searchMatch-selected': {
-    backgroundColor: 'light-dark(rgba(249,115,22,.38), rgba(249,115,22,.45))',
-  },
-  '.cm-selectionMatch': {
-    backgroundColor: 'var(--dsw-alias-bg-multi-select, rgba(59,130,246,.16))',
-  },
-  '.cm-selectionMatch-main': {
-    backgroundColor: 'var(--dsw-alias-bg-multi-select, rgba(59,130,246,.24))',
-  },
-  '.cm-panels': {
-    backgroundColor: 'var(--dck-surface)',
-    color: 'var(--dck-text)',
-    fontFamily: 'inherit',
-    borderColor: 'var(--dck-border)',
-  },
-  '.cm-panels.cm-panels-top': { borderBottom: '1px solid var(--dck-border)' },
-  '.cm-panel.cm-search': {
-    position: 'relative',
-    padding: '5px 26px 5px 8px',
-    fontFamily: 'inherit',
-    fontSize: '11px',
-    lineHeight: '1.5',
-  },
-  '.cm-panel.cm-search input, .cm-panel.cm-search button, .cm-panel.cm-search label': {
-    fontFamily: 'inherit',
-    fontSize: '11px',
-  },
-  '.cm-textfield': {
-    height: '23px',
-    boxSizing: 'border-box',
-    padding: '0 6px',
-    border: '1px solid var(--dck-border-strong)',
-    borderRadius: '5px',
-    backgroundColor: 'var(--dck-surface-2)',
-    color: 'var(--dck-text)',
-    outline: 'none',
-    fontFamily: 'var(--dck-mono)',
-    fontSize: '11px',
-  },
-  '.cm-textfield:focus': { borderColor: 'var(--dck-accent)' },
-  '.cm-button': {
-    height: '23px',
-    padding: '0 8px',
-    border: '1px solid var(--dck-border-strong)',
-    borderRadius: '5px',
-    backgroundImage: 'none',
-    backgroundColor: 'var(--dck-surface-2)',
-    color: 'var(--dck-text)',
-    fontSize: '11px',
-    cursor: 'pointer',
-  },
-  '.cm-button:hover': { backgroundColor: 'var(--dck-hover)' },
-  '.cm-panel.cm-search label': { color: 'var(--dck-dim)', whiteSpace: 'nowrap' },
-  '.cm-panel.cm-search [name=close]': {
-    position: 'absolute',
-    top: '3px',
-    right: '6px',
-    padding: '2px 4px',
-    border: 'none',
-    borderRadius: '4px',
-    backgroundColor: 'transparent',
-    color: 'var(--dck-dim)',
-    fontSize: '16px',
-    lineHeight: '1',
-    cursor: 'pointer',
-  },
-  '.cm-panel.cm-search [name=close]:hover': {
-    backgroundColor: 'var(--dck-hover)',
-    color: 'var(--dck-text)',
-  },
-}, { dark: false })
+function buildTheme(dark) {
+  return EditorView.theme({
+    '&': {
+      height: '100%',
+      backgroundColor: 'var(--dck-surface)',
+      color: 'var(--dck-text)',
+      fontSize: '12.5px',
+    },
+    '&.cm-focused': { outline: 'none' },
+    '.cm-scroller': {
+      fontFamily: 'var(--dck-mono)',
+      lineHeight: '1.6',
+      overflow: 'auto',
+      scrollbarWidth: 'thin',
+      scrollbarColor: 'var(--dck-border-strong) transparent',
+    },
+    '.cm-scroller::-webkit-scrollbar': { width: '9px', height: '9px' },
+    '.cm-scroller::-webkit-scrollbar-track': { background: 'transparent' },
+    '.cm-scroller::-webkit-scrollbar-thumb': {
+      border: '2px solid transparent',
+      borderRadius: '8px',
+      backgroundColor: 'var(--dck-border-strong)',
+      backgroundClip: 'content-box',
+    },
+    '.cm-content': { padding: '10px 0 36px', caretColor: 'var(--dck-text)' },
+    '.cm-line': { padding: '0 14px 0 8px' },
+    '.cm-gutters': {
+      backgroundColor: 'var(--dck-surface)',
+      color: 'var(--dck-faint)',
+      border: 'none',
+      borderRight: '1px solid var(--dck-border)',
+    },
+    '.cm-lineNumbers .cm-gutterElement': {
+      padding: '0 8px 0 12px',
+      minWidth: '38px',
+      color: 'var(--dck-faint)',
+      fontSize: '11px',
+      lineHeight: '1.6',
+      fontVariantNumeric: 'tabular-nums',
+    },
+    '.cm-activeLineGutter': { backgroundColor: 'transparent', color: 'var(--dck-text)' },
+    '.cm-foldGutter .cm-gutterElement': {
+      padding: '0 3px 0 0',
+      color: 'var(--dck-faint)',
+      cursor: 'pointer',
+    },
+    '.cm-foldGutter .cm-gutterElement:hover': { color: 'var(--dck-dim)' },
+    '.cm-foldPlaceholder': {
+      margin: '0 2px',
+      padding: '0 4px',
+      border: '1px solid var(--dck-border)',
+      borderRadius: '4px',
+      backgroundColor: 'var(--dck-surface-2)',
+      color: 'var(--dck-dim)',
+    },
+    '.cm-activeLine': { backgroundColor: 'var(--dck-hover)' },
+    '.cm-cursor, .cm-dropCursor': { borderLeftColor: 'var(--dck-text)' },
+    '.cm-selectionBackground': {
+      backgroundColor: 'var(--dsw-alias-bg-multi-select, rgba(59,130,246,.2))',
+    },
+    '&.cm-focused .cm-selectionBackground': {
+      backgroundColor: 'var(--dsw-alias-bg-multi-select, rgba(59,130,246,.2))',
+    },
+    '.cm-content ::selection': {
+      backgroundColor: 'var(--dsw-alias-bg-multi-select, rgba(59,130,246,.2))',
+    },
+    '.cm-matchingBracket': {
+      backgroundColor: 'var(--dsw-alias-bg-multi-select, rgba(59,130,246,.18))',
+      outline: '1px solid var(--dck-border-strong)',
+    },
+    '.cm-nonmatchingBracket': { color: 'var(--dck-danger)' },
+    '.cm-searchMatch': {
+      backgroundColor: 'light-dark(rgba(234,179,8,.32), rgba(234,179,8,.24))',
+      outline: '1px solid light-dark(rgba(180,83,9,.45), rgba(250,204,21,.45))',
+      borderRadius: '2px',
+    },
+    '.cm-searchMatch.cm-searchMatch-selected': {
+      backgroundColor: 'light-dark(rgba(249,115,22,.38), rgba(249,115,22,.45))',
+    },
+    '.cm-selectionMatch': {
+      backgroundColor: 'var(--dsw-alias-bg-multi-select, rgba(59,130,246,.16))',
+    },
+    '.cm-selectionMatch-main': {
+      backgroundColor: 'var(--dsw-alias-bg-multi-select, rgba(59,130,246,.24))',
+    },
+    '.cm-panels': {
+      backgroundColor: 'var(--dck-surface-2)',
+      color: 'var(--dck-text)',
+      fontFamily: 'inherit',
+      borderColor: 'var(--dck-border)',
+    },
+    '.cm-panels.cm-panels-top': { borderBottom: '1px solid var(--dck-border)' },
+    '.cm-panel.cm-search': {
+      position: 'relative',
+      padding: '6px 28px 6px 10px',
+      fontFamily: 'inherit',
+      fontSize: '12px',
+      lineHeight: '1.5',
+    },
+    '.cm-panel.cm-search input, .cm-panel.cm-search button, .cm-panel.cm-search label': {
+      fontFamily: 'inherit',
+      fontSize: '12px',
+    },
+    '.cm-textfield': {
+      height: '26px',
+      boxSizing: 'border-box',
+      padding: '0 8px',
+      border: '1px solid var(--dck-border-strong)',
+      borderRadius: '6px',
+      backgroundColor: 'var(--dck-surface)',
+      color: 'var(--dck-text)',
+      outline: 'none',
+      fontFamily: 'var(--dck-mono)',
+      fontSize: '12px',
+    },
+    '.cm-textfield:focus': { borderColor: 'var(--dck-accent)' },
+    '.cm-button': {
+      height: '26px',
+      padding: '0 10px',
+      border: '1px solid var(--dck-border-strong)',
+      borderRadius: '6px',
+      backgroundImage: 'none',
+      backgroundColor: 'var(--dck-surface)',
+      color: 'var(--dck-text)',
+      fontSize: '12px',
+      cursor: 'pointer',
+    },
+    '.cm-button:hover': { backgroundColor: 'var(--dck-hover)' },
+    '.cm-panel.cm-search label': { color: 'var(--dck-dim)', whiteSpace: 'nowrap' },
+    '.cm-panel.cm-search [name=close]': {
+      position: 'absolute',
+      top: '4px',
+      right: '6px',
+      padding: '2px 5px',
+      border: 'none',
+      borderRadius: '4px',
+      backgroundColor: 'transparent',
+      color: 'var(--dck-dim)',
+      fontSize: '16px',
+      lineHeight: '1',
+      cursor: 'pointer',
+    },
+    '.cm-panel.cm-search [name=close]:hover': {
+      backgroundColor: 'var(--dck-hover)',
+      color: 'var(--dck-text)',
+    },
+  }, { dark: Boolean(dark) })
+}
+
+const lightTheme = buildTheme(false)
+const darkTheme = buildTheme(true)
+
+function detectDarkMode() {
+  try {
+    if (typeof document !== 'undefined') {
+      const root = document.documentElement
+      const attr = root?.getAttribute?.('data-theme') || root?.getAttribute?.('data-color-scheme')
+      if (attr === 'dark') return true
+      if (attr === 'light') return false
+      if (root?.classList?.contains?.('dark')) return true
+      if (root?.classList?.contains?.('light')) return false
+    }
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      return window.matchMedia('(prefers-color-scheme: dark)').matches
+    }
+  } catch {
+    // 忽略探测异常。
+  }
+  return false
+}
 
 const highlightStyle = HighlightStyle.define([
   { tag: [t.controlKeyword], color: 'var(--dck-syn-control)' },
@@ -463,7 +481,9 @@ class EditorWorkspace {
     this.languageCache = new Map()
     this.phrasesCompartment = new Compartment()
     this.languageCompartment = new Compartment()
+    this.themeCompartment = new Compartment()
     this.contentAttributesCompartment = new Compartment()
+    this.darkMode = typeof options.darkMode === 'boolean' ? options.darkMode : detectDarkMode()
     this.locale = normalizeLocale(this.getLocale())
   }
 
@@ -509,7 +529,7 @@ class EditorWorkspace {
         autocorrect: 'off',
       })),
       EditorView.updateListener.of(update => this.handleUpdateByStableKey(stableKey, update)),
-      theme,
+      this.themeCompartment.of(this.darkMode ? darkTheme : lightTheme),
       syntaxHighlighting(highlightStyle),
       keymap.of(keyBindings),
     ]
@@ -762,6 +782,17 @@ class EditorWorkspace {
     this.locale = next
     for (const tab of this.tabs.values()) {
       const effect = this.phrasesCompartment.reconfigure(EditorState.phrases.of(this.getPhrases()))
+      if (tab.view !== null && tab.view !== undefined) tab.view.dispatch({ effects: effect })
+      else tab.state = tab.state.update({ effects: effect }).state
+    }
+  }
+
+  setDarkMode(isDark) {
+    const next = Boolean(isDark)
+    if (next === this.darkMode) return
+    this.darkMode = next
+    for (const tab of this.tabs.values()) {
+      const effect = this.themeCompartment.reconfigure(next ? darkTheme : lightTheme)
       if (tab.view !== null && tab.view !== undefined) tab.view.dispatch({ effects: effect })
       else tab.state = tab.state.update({ effects: effect }).state
     }

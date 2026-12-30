@@ -13,6 +13,7 @@ import {
   parseSearchFilters,
   pathMatchesFilters,
   replaceAllInText,
+  replaceMatchesInText,
   replaceSingleInText,
   workspaceMatchesFilters,
 } from '../src/host/search-core.js'
@@ -130,6 +131,25 @@ const single = replaceSingleInText('foo foo FOO', compileSearchPattern({ query: 
 assert.equal(single.text, 'foo x FOO')
 assert.equal(single.changed, true)
 assert.equal(replaceSingleInText('foo foo FOO', compileSearchPattern({ query: 'foo' }), 1, 4, 7, 'x', true, 'bar').changed, false)
+const selective = replaceMatchesInText(
+  'foo foo FOO',
+  compileSearchPattern({ query: 'foo' }),
+  [{ lineNumber: 1, start: 0, end: 3, expectedText: 'foo' }, { lineNumber: 1, start: 8, end: 11, expectedText: 'FOO' }],
+  'baz',
+  true,
+)
+assert.equal(selective.text, 'baz foo BAZ')
+assert.equal(selective.count, 2)
+assert.equal(selective.matchedCount, 2)
+const staleSelective = replaceMatchesInText(
+  'foo foo FOO',
+  compileSearchPattern({ query: 'foo' }),
+  [{ lineNumber: 1, start: 0, end: 3, expectedText: 'wrong' }],
+  'baz',
+  true,
+)
+assert.equal(staleSelective.count, 0)
+assert.equal(staleSelective.matchedCount, 0)
 
 const filters = parseSearchFilters('*.php, src/**, workspace:Beta, @Alpha workspace', 'vendor/**, *.log')
 assert.deepEqual(filters.workspaceNames, ['Beta', 'Alpha workspace'])
@@ -441,6 +461,42 @@ assert.equal(
 const leftoverTemps = (await fs.readdir(alpha)).filter(name => name.startsWith('.dsh-codekit-replace-'))
 assert.deepEqual(leftoverTemps, [], '原子写回成功后不应遗留临时文件')
 
+// replace 必须拒绝含 NUL 的替换文本与含 NUL 的目标文件
+await assert.rejects(
+  nodeService.replace({ mode: 'files', query: 'a', replacement: 'x\0y', files: [] }),
+  error => error.code === 'invalid-replacement' && error.status === 400,
+)
+const nulTextPath = path.join(alpha, 'nul-inside.txt')
+await fs.writeFile(nulTextPath, Buffer.from('hello needle\x00world\n', 'utf8'))
+const nulReplace = await nodeService.replace({
+  mode: 'files',
+  query: 'needle',
+  replacement: 'safe',
+  files: [{ workspaceId: 'ws-a', relativePath: 'nul-inside.txt' }],
+})
+assert.equal(nulReplace.filesChanged, 0)
+assert.equal(nulReplace.results[0].reason, 'binary', '含 NUL 字节的文件不得被 replace 写坏')
+
+// mode: 'matches' 精确跳过用户忽略的条目
+const matchesTarget = path.join(alpha, 'selective.txt')
+await fs.writeFile(matchesTarget, 'keepone keepone keepone\n', 'utf8')
+const matchesReplace = await nodeService.replace({
+  mode: 'matches',
+  query: 'keepone',
+  replacement: 'replaced',
+  files: [{
+    workspaceId: 'ws-a',
+    relativePath: 'selective.txt',
+    matches: [
+      { lineNumber: 1, start: 0, end: 7, matchText: 'keepone' },
+      { lineNumber: 1, start: 16, end: 23, matchText: 'keepone' },
+    ],
+  }],
+})
+assert.equal(matchesReplace.filesChanged, 1)
+assert.equal(matchesReplace.replacements, 2)
+assert.equal(await fs.readFile(matchesTarget, 'utf8'), 'replaced keepone replaced\n')
+
 // ------------------------------------------------------------ HTTP：NDJSON 流、断开取消与错误事件
 
 function makeApiRequest(action, payload) {
@@ -448,6 +504,11 @@ function makeApiRequest(action, payload) {
   return {
     method: 'POST',
     url: `/dsh-codekit/api/${action}`,
+    headers: {
+      'content-type': 'application/json',
+      'x-dsh-codekit': '1',
+      'sec-fetch-site': 'same-origin',
+    },
     async *[Symbol.asyncIterator]() {
       yield Buffer.from(text, 'utf8')
     },

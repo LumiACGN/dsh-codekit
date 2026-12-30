@@ -1,12 +1,13 @@
 /**
  * 工作区文件 HTTP 接口（浏览、读取、保存、流式搜索与安全替换）。
  *
- * 与 dsh-source-control 保持同一形态：以 prefix 路由挂在 webServer 上，
- * 只接受 POST JSON，响应统一为 `{ ok: true, value }` 或
- * `{ ok: false, error: { code, message } }`。
+ * 与 @lumiacgn/dsh-source-control 保持同一安全基线：
+ * 以 prefix 路由挂在 webServer 上，仅接受 POST application/json，
+ * 强制校验 Sec-Fetch-Site 与自定义头 X-DSH-Codekit: 1 防范 CSRF，
+ * 超大请求体立即断开连接并返回 413。
  */
 
-import { CodekitError } from './tree.js'
+import { CodekitError } from './fs-utils.js'
 
 /** 浏览动作的请求体上限：只需要很小的工作区标识与相对路径。 */
 const MAX_BODY_BYTES = 64 * 1024
@@ -48,13 +49,29 @@ function sendJson(res, status, payload) {
   res.end(body)
 }
 
+function readHeader(req, name) {
+  const headers = req.headers ?? {}
+  const direct = headers[name]
+  if (typeof direct === 'string') return direct
+  if (Array.isArray(direct) && typeof direct[0] === 'string') return direct[0]
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() !== name) continue
+    if (typeof value === 'string') return value
+    if (Array.isArray(value) && typeof value[0] === 'string') return value[0]
+  }
+  return ''
+}
+
 async function readJsonBody(req, limit) {
   const chunks = []
   let size = 0
   for await (const chunk of req) {
     const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
     size += buffer.length
-    if (size > limit) throw new CodekitError('请求体过大', 'body-too-large', 413)
+    if (size > limit) {
+      if (typeof req.destroy === 'function') req.destroy()
+      throw new CodekitError('请求体过大', 'body-too-large', 413)
+    }
     chunks.push(buffer)
   }
   if (chunks.length === 0) return {}
@@ -72,7 +89,7 @@ async function readJsonBody(req, limit) {
  * 创建 HTTP 处理器。
  * @param {{
  *   service: { bootstrap: Function, listDirectory: Function, readFile: Function, saveFile: Function },
- *   indexService?: { getSnapshot: Function, refresh: Function } | null,
+ *   indexService?: { getSnapshot: Function, refresh: Function, addFile?: Function } | null,
  *   searchService?: { prepare: Function, runSearch: Function, replace: Function } | null,
  *   fileOps?: object | null,
  *   apiPath: string,
@@ -86,6 +103,20 @@ export function createApiHandler({ service, indexService = null, searchService =
     try {
       if (req.method !== 'POST') {
         sendJson(res, 405, { ok: false, error: { code: 'method-not-allowed', message: '代码接口只接受 POST' } })
+        return
+      }
+      const contentType = readHeader(req, 'content-type').trim().toLowerCase()
+      if (!contentType.startsWith('application/json')) {
+        sendJson(res, 415, { ok: false, error: { code: 'unsupported-media-type', message: '请求必须使用 application/json' } })
+        return
+      }
+      const fetchSite = readHeader(req, 'sec-fetch-site').trim().toLowerCase()
+      if (fetchSite !== '' && fetchSite !== 'same-origin' && fetchSite !== 'none') {
+        sendJson(res, 403, { ok: false, error: { code: 'csrf-rejected', message: '已拒绝跨站请求' } })
+        return
+      }
+      if (readHeader(req, 'x-dsh-codekit').trim() !== '1') {
+        sendJson(res, 403, { ok: false, error: { code: 'csrf-rejected', message: '缺少必要的同源校验头' } })
         return
       }
       const url = new URL(req.url ?? '/', 'http://127.0.0.1')
@@ -158,13 +189,10 @@ export function createApiHandler({ service, indexService = null, searchService =
       else if (action === 'readFile') value = await service.readFile(body)
       else if (action === 'saveFile') {
         value = await service.saveFile(body)
-        // 若外部新增的文件由本插件打开并保存，顺手做一次局部索引 upsert；
-        // 新建、重命名与删除由文件操作服务增量同步索引。
         if (typeof indexService?.addFile === 'function') {
           void indexService.addFile(body.workspaceId, body.path).catch(() => {})
         }
-      }
-      else {
+      } else {
         if (indexService === null || typeof indexService?.getSnapshot !== 'function') {
           throw new CodekitError('路径索引服务不可用', 'index-unavailable', 503)
         }

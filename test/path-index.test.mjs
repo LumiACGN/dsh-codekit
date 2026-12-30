@@ -171,6 +171,11 @@ const statusOnly = await service.getSnapshot({ includeFiles: false })
 assert.deepEqual(statusOnly.files, [], '预取快照可省略完整路径数组')
 assert.equal(statusOnly.filesOmitted, true)
 assert.equal(statusOnly.stats.total, built.files.length)
+const unchangedSnapshot = await service.getSnapshot({ sinceRevision: built.revision })
+assert.deepEqual(unchangedSnapshot.files, [], 'sinceRevision 未变化时不应重复返回完整数组')
+assert.equal(unchangedSnapshot.filesOmitted, true)
+assert.equal(unchangedSnapshot.unchanged, true)
+assert.equal(unchangedSnapshot.stats.total, built.files.length)
 assert.equal(built.stats.truncatedWorkspaces.includes('ws-a'), false)
 const workspaceStats = await fs.readFile(cachePath, 'utf8').then(text => JSON.parse(text))
 assert.equal(workspaceStats.version, 1)
@@ -319,6 +324,11 @@ if (bundled !== undefined) {
   assert.equal(viaRg.files.filter(entry => entry.workspaceId === 'ws-a').length, expectedRelativePaths.length + 1)
   serviceRg.dispose()
 }
+
+const evilRules = parseGitignore('a/**/**/**/**/**/**/**/**/**/**/b\n' + 'x'.repeat(600) + '\n', '')
+assert.equal(evilRules.length, 2)
+assert.equal(isGitIgnored('a/c/d/b', false, evilRules), true)
+assert.equal(isGitIgnored('safe/file.txt', false, evilRules), false)
 
 // ------------------------------------------------------------ 停用与释放
 

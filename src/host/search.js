@@ -2,9 +2,10 @@
  * 全局搜索与替换宿主服务。
  *
  * - 优先使用 rg --json 流式读取匹配；不可用时降级为 Node 逐行流式读取；
- * - 自动跳过二进制与超大文件，结果达到上限即终止并报告截断；
- * - 支持大小写/整词/正则、包含/排除 glob 与 workspace:名称 限定；
- * - 替换仅写工作区真实边界内的普通 UTF-8 文件；已打开标签由浏览器半在编辑器缓冲中替换。
+ * - scopePathPrefix 直接下推到 rg 目标参数和遍历器起点，不再全盘扫工作区；
+ * - 同一行 UTF-8 字节偏移转 UTF-16 索引为单趟 O(N)，单行 JSON 缓冲带上限熔断；
+ * - 替换严格拒绝符号链接、二进制与含 NUL 字符文件，原子写回前复核 mtime/size，
+ *   支持 single / files / matches 三种精确替换模式。
  */
 
 import { spawn } from 'node:child_process'
@@ -14,7 +15,15 @@ import path from 'node:path'
 import readline from 'node:readline'
 import { StringDecoder } from 'node:string_decoder'
 
-import { CodekitError, normalizeIgnoredDirectories, normalizeRelativePath } from './tree.js'
+import {
+  BINARY_EXTENSIONS,
+  CodekitError,
+  escapeGlobName,
+  normalizeRelativePath,
+  readFully,
+  resolveWorkspaceTarget,
+  writeFully,
+} from './fs-utils.js'
 import { discoverFileTools, isGitIgnored, normalizeIndexPath, parseGitignore } from './path-index.js'
 import {
   compileSearchPattern,
@@ -23,90 +32,69 @@ import {
   parseSearchFilters,
   pathMatchesFilters,
   replaceAllInText,
+  replaceMatchesInText,
   replaceSingleInText,
   workspaceMatchesFilters,
 } from './search-core.js'
+import { normalizeIgnoredDirectories } from './tree.js'
 import { listRegisteredWorkspaces } from './workspaces.js'
 
 export const DEFAULT_SEARCH_MAX_RESULTS = 2000
 export const DEFAULT_SEARCH_MAX_FILE_BYTES = 2 * 1024 * 1024
-
-const BINARY_EXTENSIONS = new Set([
-  '.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.bmp', '.avif',
-  '.pdf', '.zip', '.gz', '.tgz', '.bz2', '.xz', '.7z', '.rar', '.tar',
-  '.exe', '.dll', '.so', '.dylib', '.bin', '.class', '.jar', '.war', '.wasm',
-  '.o', '.obj', '.a', '.lib', '.pdb',
-  '.woff', '.woff2', '.ttf', '.otf', '.eot',
-  '.mp3', '.mp4', '.wav', '.ogg', '.flac', '.mov', '.avi', '.mkv', '.webm',
-  '.sqlite', '.db', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx',
-])
+const MAX_RG_JSON_LINE_BYTES = 4 * 1024 * 1024
 
 const UTF8_BOM = Buffer.from([0xEF, 0xBB, 0xBF])
 
-function abortError(signal) {
-  const error = new Error('搜索已取消')
-  error.name = 'AbortError'
-  if (signal?.reason !== undefined) error.cause = signal.reason
-  return error
-}
-
-function isInsideRoot(root, target) {
-  const caseInsensitive = process.platform === 'win32'
-  const from = caseInsensitive ? root.toLowerCase() : root
-  const to = caseInsensitive ? target.toLowerCase() : target
-  const rel = path.relative(from, to)
-  return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel))
-}
-
-function byteOffsetToStringIndex(text, byteOffset) {
-  if (byteOffset <= 0) return 0
-  let bytes = 0
-  let index = 0
-  for (const char of text) {
-    const length = Buffer.byteLength(char)
-    if (bytes + length > byteOffset) break
-    bytes += length
-    index += char.length
+/**
+ * 单趟 O(N) 把一行内全部 rg UTF-8 submatch 字节偏移转换为 JavaScript UTF-16 索引。
+ * 纯 ASCII 行直接 O(1) 返回原偏移，避免压缩大行上的 O(N×M) 阻塞。
+ * @param {string} rawLine 原始行文本（不含或含末尾换行）。
+ * @param {Array<{ start?: number, end?: number }>} submatches rg 子匹配列表。
+ * @returns {Array<{ start: number, end: number }>} UTF-16 索引列表。
+ */
+function mapSubmatchByteOffsets(rawLine, submatches) {
+  const isAscii = Buffer.byteLength(rawLine, 'utf8') === rawLine.length
+  if (isAscii) {
+    return submatches.map(submatch => ({
+      start: Math.max(0, Math.min(rawLine.length, Number(submatch?.start))),
+      end: Math.max(0, Math.min(rawLine.length, Number(submatch?.end))),
+    }))
   }
-  return index
-}
-
-function escapeGlobName(name) {
-  return name.replace(/[*?[\]{}]/gu, '\\$&')
-}
-
-async function readFully(handle, buffer, length, position) {
-  let offset = 0
-  while (offset < length) {
-    const { bytesRead } = await handle.read(buffer, offset, length - offset, position + offset)
-    if (bytesRead === 0) break
-    offset += bytesRead
+  const offsets = new Set()
+  for (const submatch of submatches) {
+    const startByte = Number(submatch?.start)
+    const endByte = Number(submatch?.end)
+    if (Number.isFinite(startByte) && startByte >= 0) offsets.add(startByte)
+    if (Number.isFinite(endByte) && endByte >= 0) offsets.add(endByte)
   }
-  return offset
-}
-
-async function writeFully(handle, buffer) {
-  let offset = 0
-  while (offset < buffer.length) {
-    const { bytesWritten } = await handle.write(buffer, offset, buffer.length - offset, offset)
-    if (bytesWritten === 0) throw new CodekitError('写入文件失败', 'write-failed', 500)
-    offset += bytesWritten
+  const sorted = [...offsets].sort((a, b) => a - b)
+  const map = new Map()
+  let sortedIdx = 0
+  let bytePos = 0
+  let charPos = 0
+  for (const char of rawLine) {
+    while (sortedIdx < sorted.length && sorted[sortedIdx] <= bytePos) {
+      map.set(sorted[sortedIdx], charPos)
+      sortedIdx += 1
+    }
+    if (sortedIdx >= sorted.length) break
+    bytePos += Buffer.byteLength(char, 'utf8')
+    charPos += char.length
   }
+  while (sortedIdx < sorted.length) {
+    map.set(sorted[sortedIdx], charPos)
+    sortedIdx += 1
+  }
+  return submatches.map(submatch => ({
+    start: map.get(Number(submatch?.start)) ?? 0,
+    end: map.get(Number(submatch?.end)) ?? 0,
+  }))
 }
 
 /**
  * 创建搜索/替换服务。
  * @param {any} ctx Host 上下文。
- * @param {{
- *   ignoredDirectories?: unknown,
- *   maxResults?: number,
- *   maxFileBytes?: number,
- *   fsImpl?: typeof fs,
- *   fsSyncImpl?: typeof fsSync,
- *   spawnImpl?: typeof spawn,
- *   toolCandidates?: object[],
- *   env?: Record<string, string | undefined>,
- * }} [options] 选项。
+ * @param {object} [options] 选项。
  * @returns {object} 搜索服务。
  */
 export function createSearchService(ctx, options = {}) {
@@ -132,9 +120,7 @@ export function createSearchService(ctx, options = {}) {
     if (disposed) throw new CodekitError('代码浏览插件已停用', 'search-disposed', 503)
   }
 
-  /**
-   * 校验并规范化搜索请求（同步抛出 CodekitError）。
-   */
+  /** 校验并规范化搜索请求（同步抛出 CodekitError）。 */
   function prepare(input = {}) {
     ensureNotDisposed()
     const query = typeof input.query === 'string' ? input.query : ''
@@ -155,10 +141,14 @@ export function createSearchService(ctx, options = {}) {
     const scopeWorkspaceId = typeof input.scopeWorkspaceId === 'string' && input.scopeWorkspaceId.trim().length > 0
       ? input.scopeWorkspaceId.trim()
       : null
-    let scopePathPrefix = typeof input.scopePathPrefix === 'string' ? input.scopePathPrefix.replace(/\\/gu, '/') : ''
-    while (scopePathPrefix.startsWith('./')) scopePathPrefix = scopePathPrefix.slice(2)
-    scopePathPrefix = scopePathPrefix.replace(/^\/+/u, '')
-    if (scopePathPrefix.length > 0 && !scopePathPrefix.endsWith('/')) scopePathPrefix += '/'
+    let scopeDir = ''
+    if (typeof input.scopePathPrefix === 'string' && input.scopePathPrefix.trim().length > 0) {
+      let cleaned = input.scopePathPrefix.replace(/\\/gu, '/')
+      while (cleaned.startsWith('./')) cleaned = cleaned.slice(2)
+      cleaned = cleaned.replace(/^\/+|\/+$/gu, '')
+      scopeDir = normalizeRelativePath(cleaned, true)
+    }
+    const scopePathPrefix = scopeDir.length > 0 ? `${scopeDir}/` : ''
     const skip = new Set()
     if (Array.isArray(input.skipFiles)) {
       for (const item of input.skipFiles) {
@@ -183,6 +173,7 @@ export function createSearchService(ctx, options = {}) {
       exclude: typeof input.exclude === 'string' ? input.exclude : '',
       filters,
       scopeWorkspaceId,
+      scopeDir,
       scopePathPrefix,
       skip,
       maxResults: limit,
@@ -191,7 +182,7 @@ export function createSearchService(ctx, options = {}) {
     }
   }
 
-  function rgArguments(prepared) {
+  function rgArguments(prepared, targetArg = '.') {
     const args = [
       '--json',
       '--line-number',
@@ -221,7 +212,7 @@ export function createSearchService(ctx, options = {}) {
     for (const rule of prepared.filters.excludeRules) {
       args.push('--glob', `!${rule.pattern}`)
     }
-    args.push('-e', prepared.query, '.')
+    args.push('-e', prepared.query, '--', targetArg)
     return args
   }
 
@@ -233,8 +224,32 @@ export function createSearchService(ctx, options = {}) {
     return /\(\?[=!<]|\\[1-9]|\\k</u.test(query)
   }
 
+  async function resolveScopeDirectory(root, scopeDir) {
+    if (scopeDir === '') return { ok: true, targetArg: '.', startRelative: '' }
+    try {
+      const resolved = await resolveWorkspaceTarget(fsImpl, root, scopeDir, {
+        allowRoot: true,
+        rejectSymlinks: true,
+      })
+      if (!resolved.stats.isDirectory()) return { ok: false, missing: true }
+      return { ok: true, targetArg: resolved.normalized, startRelative: resolved.normalized }
+    } catch (error) {
+      if (error instanceof CodekitError && error.code === 'path-not-found') {
+        return { ok: false, missing: true }
+      }
+      throw error
+    }
+  }
+
   async function* runRgWorkspace(candidate, root, workspace, prepared, state, signal) {
-    const args = rgArguments(prepared)
+    let scope
+    try {
+      scope = await resolveScopeDirectory(root, prepared.scopeDir)
+    } catch (error) {
+      return { error: error instanceof Error ? error.message : String(error) }
+    }
+    if (!scope.ok) return { ok: true }
+    const args = rgArguments(prepared, scope.targetArg)
     let child
     try {
       child = spawnImpl(candidate.command, args, {
@@ -249,6 +264,7 @@ export function createSearchService(ctx, options = {}) {
     let stderr = ''
     let stopped = false
     let decoderPending = ''
+    let skippingOversizedLine = false
     const decoder = new StringDecoder('utf8')
     let closeCode = null
     const closed = new Promise(resolve => {
@@ -269,74 +285,105 @@ export function createSearchService(ctx, options = {}) {
     child.stderr?.on('data', chunk => {
       if (stderr.length < 4096) stderr += String(chunk)
     })
+
+    const consumeLine = function* (line) {
+      if (line.length === 0) return
+      let payload
+      try { payload = JSON.parse(line) } catch { return }
+      if (payload?.type !== 'match') return
+      const data = payload.data ?? {}
+      const relativePath = normalizeIndexPath(data.path?.text)
+      if (relativePath === null) return
+      if (!pathMatchesFilters(relativePath, prepared.filters)) return
+      if (prepared.scopePathPrefix.length > 0) {
+        const matchPath = process.platform === 'win32' ? relativePath.toLowerCase() : relativePath
+        const matchPrefix = process.platform === 'win32' ? prepared.scopePathPrefix.toLowerCase() : prepared.scopePathPrefix
+        if (!matchPath.startsWith(matchPrefix)) return
+      }
+      if (prepared.skip.has(`${workspace.id}\u0000${relativePath}`)) return
+      const rawLine = typeof data.lines?.text === 'string' ? data.lines.text : ''
+      if (rawLine.length === 0) return
+      const lineText = rawLine.replace(/\r?\n$/u, '')
+      const submatches = Array.isArray(data.submatches) ? data.submatches : []
+      if (submatches.length === 0) return
+      const mapped = mapSubmatchByteOffsets(rawLine, submatches)
+      for (let index = 0; index < submatches.length; index += 1) {
+        if (signal.aborted) {
+          stopChild()
+          break
+        }
+        const submatch = submatches[index]
+        if (submatch === null || typeof submatch !== 'object') continue
+        const startByte = Number(submatch.start)
+        const endByte = Number(submatch.end)
+        if (!Number.isFinite(startByte) || !Number.isFinite(endByte) || endByte <= startByte) continue
+        const { start, end } = mapped[index]
+        if (end <= start || start < 0 || end > lineText.length) continue
+        if (state.totalMatches >= state.maxResults) {
+          state.truncated = true
+          stopChild()
+          break
+        }
+        const snippet = makeMatchSnippet(lineText, start, end)
+        state.totalMatches += 1
+        state.files.add(`${workspace.id}\u0000${relativePath}`)
+        yield {
+          type: 'match',
+          workspaceId: workspace.id,
+          relativePath,
+          lineNumber: Number(data.line_number) || 0,
+          column: start + 1,
+          start,
+          end,
+          lineText: snippet.lineText,
+          clipStart: snippet.clipStart,
+          lineLength: snippet.lineLength,
+          matchText: snippet.matchText,
+          matchTextTruncated: snippet.matchTextTruncated,
+        }
+        if (stopped) break
+      }
+    }
+
     try {
       if (child.stdout !== null && child.stdout !== undefined) {
         try {
           for await (const chunk of child.stdout) {
-          if (signal.aborted) break
-          decoderPending += decoder.write(chunk)
-          let newlineIndex
-          while ((newlineIndex = decoderPending.indexOf('\n')) >= 0) {
-            const line = decoderPending.slice(0, newlineIndex).replace(/\r$/u, '')
-            decoderPending = decoderPending.slice(newlineIndex + 1)
-            if (line.length === 0) continue
-            let payload
-            try { payload = JSON.parse(line) } catch { continue }
-            if (payload?.type !== 'match') continue
-            const data = payload.data ?? {}
-            const relativePath = normalizeIndexPath(data.path?.text)
-            if (relativePath === null) continue
-            if (!pathMatchesFilters(relativePath, prepared.filters)) continue
-            if (prepared.scopePathPrefix.length > 0 && !relativePath.startsWith(prepared.scopePathPrefix)) continue
-            if (prepared.skip.has(`${workspace.id}\u0000${relativePath}`)) continue
-            const rawLine = typeof data.lines?.text === 'string' ? data.lines.text : ''
-            if (rawLine.length === 0) continue
-            const lineText = rawLine.replace(/\r?\n$/u, '')
-            const submatches = Array.isArray(data.submatches) ? data.submatches : []
-            for (const submatch of submatches) {
-              if (signal.aborted) {
-                stopChild()
+            if (signal.aborted) break
+            const decoded = decoder.write(chunk)
+            let cursor = 0
+            while (cursor < decoded.length && !stopped) {
+              const newlineIndex = decoded.indexOf('\n', cursor)
+              if (skippingOversizedLine) {
+                if (newlineIndex < 0) break
+                skippingOversizedLine = false
+                cursor = newlineIndex + 1
+                continue
+              }
+              if (newlineIndex < 0) {
+                decoderPending += decoded.slice(cursor)
+                if (decoderPending.length > MAX_RG_JSON_LINE_BYTES) {
+                  decoderPending = ''
+                  skippingOversizedLine = true
+                }
                 break
               }
-              if (submatch === null || typeof submatch !== 'object') continue
-              const startByte = Number(submatch.start)
-              const endByte = Number(submatch.end)
-              if (!Number.isFinite(startByte) || !Number.isFinite(endByte) || endByte <= startByte) continue
-              const start = byteOffsetToStringIndex(rawLine, startByte)
-              const end = byteOffsetToStringIndex(rawLine, endByte)
-              if (end <= start || start < 0 || end > lineText.length) continue
-              if (state.totalMatches >= state.maxResults) {
-                state.truncated = true
-                stopChild()
-                break
-              }
-              const snippet = makeMatchSnippet(lineText, start, end)
-              state.totalMatches += 1
-              state.files.add(`${workspace.id}\u0000${relativePath}`)
-              yield {
-                type: 'match',
-                workspaceId: workspace.id,
-                relativePath,
-                lineNumber: Number(data.line_number) || 0,
-                column: start + 1,
-                start,
-                end,
-                lineText: snippet.lineText,
-                clipStart: snippet.clipStart,
-                lineLength: snippet.lineLength,
-                matchText: snippet.matchText,
-                matchTextTruncated: snippet.matchTextTruncated,
-              }
-              if (stopped) break
+              const line = (decoderPending + decoded.slice(cursor, newlineIndex)).replace(/\r$/u, '')
+              decoderPending = ''
+              cursor = newlineIndex + 1
+              if (line.length > MAX_RG_JSON_LINE_BYTES) continue
+              yield* consumeLine(line)
             }
             if (stopped) break
           }
-            if (stopped) break
+          if (!stopped && !signal.aborted) {
+            const tail = (decoderPending + decoder.end()).replace(/\r$/u, '')
+            decoderPending = ''
+            if (!skippingOversizedLine && tail.length > 0 && tail.length <= MAX_RG_JSON_LINE_BYTES) {
+              yield* consumeLine(tail)
+            }
           }
         } catch (error) {
-          // 候选工具启动失败（如 ENOENT）时 stdout 会提前关闭；这属于
-          // “该候选不可用”，交由外层继续尝试随附 rg 或 Node 降级，
-          // 而不是让 Premature close 中止整个搜索。
           if (spawnFailure === null) throw error
         }
       }
@@ -354,29 +401,44 @@ export function createSearchService(ctx, options = {}) {
     return { error: detail }
   }
 
+  async function readGitignoreRules(absoluteDir, relativeDir) {
+    try {
+      const content = await fsImpl.readFile(path.join(absoluteDir, '.gitignore'), 'utf8')
+      return parseGitignore(content, relativeDir)
+    } catch {
+      return []
+    }
+  }
+
   async function* walkWorkspaceFiles(root, prepared, signal) {
-    const rulesByDir = [{ relative: '', rules: [] }]
+    const scope = await resolveScopeDirectory(root, prepared.scopeDir)
+    if (!scope.ok) return
+    let initialRules = []
+    if (prepared.useIgnore && scope.startRelative !== '') {
+      const parts = scope.startRelative.split('/')
+      let acc = ''
+      for (let index = 0; index < parts.length; index += 1) {
+        const dirAbs = acc === '' ? root : path.join(root, ...acc.split('/'))
+        const loaded = await readGitignoreRules(dirAbs, acc)
+        if (loaded.length > 0) initialRules = [...initialRules, ...loaded]
+        acc = acc === '' ? parts[index] : `${acc}/${parts[index]}`
+      }
+    }
+    const rulesByDir = [{ relative: scope.startRelative, rules: initialRules }]
     while (rulesByDir.length > 0) {
       if (signal.aborted) return
       const current = rulesByDir.pop()
       const absolute = current.relative === '' ? root : path.join(root, ...current.relative.split('/'))
       let localRules = []
       if (prepared.useIgnore) {
-        try {
-          const content = await fsImpl.readFile(path.join(absolute, '.gitignore'), 'utf8')
-          localRules = parseGitignore(content, current.relative)
-        } catch (error) {
-          if (error?.code !== 'ENOENT' && error?.code !== 'ENOTDIR') {
-            // 单个目录读取失败不终止整个工作区。
-          }
-        }
+        localRules = await readGitignoreRules(absolute, current.relative)
       }
       const rules = localRules.length > 0 ? [...current.rules, ...localRules] : current.rules
       let dirents
       try {
         dirents = await fsImpl.readdir(absolute, { withFileTypes: true })
       } catch (error) {
-        if (current.relative === '') throw error
+        if (current.relative === scope.startRelative) throw error
         continue
       }
       const directories = []
@@ -394,7 +456,11 @@ export function createSearchService(ctx, options = {}) {
         if (!dirent.isFile()) continue
         if (prepared.useIgnore && isGitIgnored(relativePath, false, rules)) continue
         if (!pathMatchesFilters(relativePath, prepared.filters)) continue
-        if (prepared.scopePathPrefix.length > 0 && !relativePath.startsWith(prepared.scopePathPrefix)) continue
+        if (prepared.scopePathPrefix.length > 0) {
+          const matchPath = process.platform === 'win32' ? relativePath.toLowerCase() : relativePath
+          const matchPrefix = process.platform === 'win32' ? prepared.scopePathPrefix.toLowerCase() : prepared.scopePathPrefix
+          if (!matchPath.startsWith(matchPrefix)) continue
+        }
         yield { relativePath, absolute: path.join(absolute, dirent.name) }
       }
       for (let index = directories.length - 1; index >= 0; index -= 1) rulesByDir.push(directories[index])
@@ -431,8 +497,7 @@ export function createSearchService(ctx, options = {}) {
         } catch {
           continue
         }
-        if (!stats.isFile() || stats.size > maxFileBytes) continue
-        if (stats.size === 0) continue
+        if (!stats.isFile() || stats.size > maxFileBytes || stats.size === 0) continue
         if (await isProbablyBinary(file.absolute, file.relativePath, stats.size)) continue
         let stream
         let rl
@@ -494,9 +559,7 @@ export function createSearchService(ctx, options = {}) {
     }
   }
 
-  /**
-   * 流式搜索。准备好后的输入来自 prepare()。
-   */
+  /** 流式搜索。准备好后的输入来自 prepare()。 */
   async function* runSearch(prepared, runOptions = {}) {
     ensureNotDisposed()
     const controller = new AbortController()
@@ -601,24 +664,19 @@ export function createSearchService(ctx, options = {}) {
       if (error?.code === 'ENOENT') throw new CodekitError('工作区目录不可用', 'workspace-unavailable', 404)
       throw error
     })
-    const normalized = normalizeRelativePath(relativePath, false)
-    const candidate = path.resolve(root, normalized)
-    if (!isInsideRoot(root, candidate)) throw new CodekitError('路径超出工作区范围', 'path-outside-workspace', 403)
-    let real
-    try {
-      real = await fsImpl.realpath(candidate)
-    } catch (error) {
-      if (error?.code === 'ENOENT') throw new CodekitError('文件不存在', 'path-not-found', 404)
-      if (error?.code === 'EACCES' || error?.code === 'EPERM') throw new CodekitError('没有权限读取该路径', 'permission-denied', 403)
-      throw error
-    }
-    if (!isInsideRoot(root, real)) throw new CodekitError('路径超出工作区范围', 'path-outside-workspace', 403)
-    return real
+    const resolved = await resolveWorkspaceTarget(fsImpl, root, relativePath, {
+      allowRoot: false,
+      rejectSymlinks: true,
+    })
+    return { target: resolved.real, normalized: resolved.normalized }
   }
 
   async function replaceOneFile(prepared, file) {
     const workspace = requireWorkspace(file.workspaceId)
-    const target = await resolveFile(workspace, file.relativePath)
+    const { target, normalized } = await resolveFile(workspace, file.relativePath)
+    if (BINARY_EXTENSIONS.has(path.extname(normalized).toLowerCase())) {
+      return { workspaceId: workspace.id, relativePath: file.relativePath, changed: false, replacements: 0, reason: 'binary' }
+    }
     let handle
     try {
       handle = await fsImpl.open(target, 'r+')
@@ -632,20 +690,26 @@ export function createSearchService(ctx, options = {}) {
       if (!stats.isFile() || stats.size > maxFileBytes) {
         return { workspaceId: workspace.id, relativePath: file.relativePath, changed: false, replacements: 0, reason: 'too-large' }
       }
+      const origMtimeMs = stats.mtimeMs
+      const origSize = stats.size
+      const origMode = stats.mode
       const buffer = Buffer.allocUnsafe(stats.size)
       const read = await readFully(handle, buffer, stats.size, 0)
+      const slice = buffer.subarray(0, read)
+      if (slice.includes(0)) {
+        return { workspaceId: workspace.id, relativePath: file.relativePath, changed: false, replacements: 0, reason: 'binary' }
+      }
       let text
       try {
-        text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(buffer.subarray(0, read))
+        text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(slice)
       } catch {
         return { workspaceId: workspace.id, relativePath: file.relativePath, changed: false, replacements: 0, reason: 'binary' }
       }
-      // 统一“匹配不含 BOM”的坐标约定：rg 与 readFile 都不把 BOM 计入列偏移。
-      // 写入时再把原始 BOM 放回，Node 搜索路径也同样在首行剥掉 BOM。
       const hadBom = text.charCodeAt(0) === 0xFEFF
       const matchableText = hadBom ? text.slice(1) : text
-      const result = file.mode === 'single'
-        ? replaceSingleInText(
+      let result
+      if (file.mode === 'single') {
+        result = replaceSingleInText(
           matchableText,
           prepared.compiled,
           file.lineNumber,
@@ -655,12 +719,25 @@ export function createSearchService(ctx, options = {}) {
           prepared.preserveCase,
           typeof file.expectedText === 'string' ? file.expectedText : undefined,
         )
-        : replaceAllInText(matchableText, prepared.compiled, prepared.replacement, prepared.preserveCase)
+      } else if (file.mode === 'matches') {
+        result = replaceMatchesInText(
+          matchableText,
+          prepared.compiled,
+          file.matches,
+          prepared.replacement,
+          prepared.preserveCase,
+        )
+        if (result.matchedCount !== file.matches.length) {
+          return { workspaceId: workspace.id, relativePath: file.relativePath, changed: false, replacements: 0, reason: 'stale' }
+        }
+      } else {
+        result = replaceAllInText(matchableText, prepared.compiled, prepared.replacement, prepared.preserveCase)
+      }
       const count = result.count ?? (result.changed === true ? 1 : 0)
       if (count === 0) {
         return { workspaceId: workspace.id, relativePath: file.relativePath, changed: false, replacements: 0, reason: 'no-match' }
       }
-      if (file.mode !== 'single'
+      if (file.mode === 'files'
         && Number.isSafeInteger(file.expectedMatches)
         && file.expectedMatches >= 0
         && count !== file.expectedMatches) {
@@ -672,8 +749,6 @@ export function createSearchService(ctx, options = {}) {
       if (nextBuffer.length > maxFileBytes) {
         return { workspaceId: workspace.id, relativePath: file.relativePath, changed: false, replacements: 0, reason: 'result-too-large' }
       }
-      // 原子写回：先写同目录临时文件并 fsync，再重命名覆盖目标文件。
-      // 原文件句柄只用于读取，避免中途失败时留下被截断的目标文件。
       await handle.close().catch(() => {})
       handle = null
       tempSequence += 1
@@ -686,9 +761,27 @@ export function createSearchService(ctx, options = {}) {
       try {
         tempHandle = await fsImpl.open(tempPath, 'wx')
         await writeFully(tempHandle, nextBuffer)
+        if (process.platform !== 'win32' && typeof tempHandle.chmod === 'function') {
+          await tempHandle.chmod(origMode & 0o777).catch(() => {})
+        }
         await tempHandle.sync()
         await tempHandle.close()
         tempHandle = null
+        // 原子覆盖前再次校验目标未被外部工具并发修改（防 TOCTOU）。
+        let currentStats
+        try {
+          currentStats = await fsImpl.lstat(target)
+        } catch (error) {
+          if (error?.code === 'ENOENT') {
+            return { workspaceId: workspace.id, relativePath: file.relativePath, changed: false, replacements: 0, reason: 'path-not-found' }
+          }
+          throw error
+        }
+        if (currentStats.isSymbolicLink()
+          || Math.abs(currentStats.mtimeMs - origMtimeMs) > 0.001
+          || currentStats.size !== origSize) {
+          return { workspaceId: workspace.id, relativePath: file.relativePath, changed: false, replacements: 0, reason: 'stale' }
+        }
         await fsImpl.rename(tempPath, target)
         renamed = true
       } finally {
@@ -702,14 +795,18 @@ export function createSearchService(ctx, options = {}) {
   }
 
   /**
-   * 替换已关闭文件。mode='single' 仅替换指定匹配；mode='files' 替换列表中每个文件的全部匹配。
+   * 替换已关闭文件。
+   * - `mode: 'single'`：仅替换指定单条匹配；
+   * - `mode: 'matches'`：按精确匹配列表批量替换（用于存在被忽略条目的文件）；
+   * - `mode: 'files'`（默认）：替换列表中每个文件的全部匹配。
    */
   async function replace(input = {}) {
     ensureNotDisposed()
     if (typeof input.replacement !== 'string') throw new CodekitError('替换内容必须是字符串', 'invalid-replacement', 400)
+    if (input.replacement.includes('\0')) throw new CodekitError('替换内容不能包含 NUL 字符', 'invalid-replacement', 400)
     if (input.replacement.length > 65536) throw new CodekitError('替换内容过长', 'replacement-too-long', 400)
     const prepared = prepare({ ...input, skipFiles: [], maxResults: 1 })
-    const mode = input.mode === 'single' ? 'single' : 'files'
+    const mode = input.mode === 'single' ? 'single' : (input.mode === 'matches' ? 'matches' : 'files')
     const files = []
     if (mode === 'single') {
       files.push({
@@ -721,6 +818,28 @@ export function createSearchService(ctx, options = {}) {
         end: input.end,
         expectedText: typeof input.matchText === 'string' ? input.matchText : undefined,
       })
+    } else if (mode === 'matches') {
+      if (!Array.isArray(input.files) || input.files.length === 0) {
+        return { filesChanged: 0, replacements: 0, results: [] }
+      }
+      if (input.files.length > 5000) throw new CodekitError('一次替换的文件数过多', 'too-many-files', 400)
+      for (const file of input.files) {
+        if (file === null || typeof file !== 'object') continue
+        const matches = Array.isArray(file.matches)
+          ? file.matches.map(item => ({
+            lineNumber: item?.lineNumber,
+            start: item?.start,
+            end: item?.end,
+            expectedText: typeof item?.matchText === 'string' ? item.matchText : undefined,
+          }))
+          : []
+        files.push({
+          mode: 'matches',
+          workspaceId: file.workspaceId,
+          relativePath: file.relativePath,
+          matches,
+        })
+      }
     } else {
       if (!Array.isArray(input.files) || input.files.length === 0) {
         return { filesChanged: 0, replacements: 0, results: [] }
@@ -728,14 +847,28 @@ export function createSearchService(ctx, options = {}) {
       if (input.files.length > 5000) throw new CodekitError('一次替换的文件数过多', 'too-many-files', 400)
       for (const file of input.files) {
         if (file === null || typeof file !== 'object') continue
-        files.push({
-          mode: 'files',
-          workspaceId: file.workspaceId,
-          relativePath: file.relativePath,
-          expectedMatches: Number.isSafeInteger(file.expectedMatches) && file.expectedMatches >= 0
-            ? file.expectedMatches
-            : undefined,
-        })
+        if (Array.isArray(file.matches) && file.matches.length > 0) {
+          files.push({
+            mode: 'matches',
+            workspaceId: file.workspaceId,
+            relativePath: file.relativePath,
+            matches: file.matches.map(item => ({
+              lineNumber: item?.lineNumber,
+              start: item?.start,
+              end: item?.end,
+              expectedText: typeof item?.matchText === 'string' ? item.matchText : undefined,
+            })),
+          })
+        } else {
+          files.push({
+            mode: 'files',
+            workspaceId: file.workspaceId,
+            relativePath: file.relativePath,
+            expectedMatches: Number.isSafeInteger(file.expectedMatches) && file.expectedMatches >= 0
+              ? file.expectedMatches
+              : undefined,
+          })
+        }
       }
     }
     const results = []

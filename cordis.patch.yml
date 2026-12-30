@@ -8,10 +8,10 @@
 # 单工作区条数上限；不会挂载常驻文件系统监听。
 - insert:
     - id: codekit
-      name: dsh-codekit
+      name: "@lumiacgn/dsh-codekit"
       config:
-        # 手动指定外部编辑器真实可执行文件路径（如 C:\Program Files\Microsoft VS Code\Code.exe）。
-        # 留空时自动探测 VS Code / VS Code Insiders / Cursor 的常见安装目录与 PATH 启动器。
+        # 手动指定受信任的外部编辑器真实可执行文件路径（如 C:\Program Files\Microsoft VS Code\Code.exe）。
+        # 仅宿主配置可信；留空时自动探测 VS Code / Cursor / VS Code Insiders。
         externalEditorPath: ''
         ignoredDirectories:
           - node_modules

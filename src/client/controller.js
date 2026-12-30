@@ -1,0 +1,3296 @@
+/**
+ * CodeKit 浏览器端核心控制器（与 React 解耦）。
+ * 负责工作区树懒加载、多标签编辑状态、路径索引、流式搜索与精确替换、
+ * 文件增删改/重命名联动、外部编辑器预设偏好以及悬浮 Toast 队列。
+ */
+
+import { apiStreamRequest } from './api.js'
+import {
+  EDITOR_PREFERENCES,
+  LARGE_FILE_BYTES_FALLBACK,
+  MAX_FILE_BYTES_FALLBACK,
+  PATH_INDEX_POLL_MS,
+  PREF_EXTERNAL_EDITOR,
+  PREF_SHOW_IGNORED,
+  PREF_SIDEBAR,
+  PREF_WIDTH,
+  RECENT_LIMIT,
+  SEARCH_DEBOUNCE_MS,
+  SEARCH_FLUSH_MS,
+  SEARCH_RESULT_LIMIT,
+  SIDEBAR_DEFAULT,
+  TREE_CONCURRENCY,
+  absoluteNodePath,
+  baseNameOf,
+  clampSidebarWidth,
+  createStore,
+  detectDarkMode,
+  errorText,
+  joinRelativePath,
+  nodeKey,
+  normalizeEditorPreference,
+  parentPathOf,
+  readRecentFiles,
+  runPool,
+  storageGet,
+  storageSet,
+  validateInlineName,
+  writeRecentFiles,
+} from './utils.js'
+
+function makeRootNode(workspace) {
+  return {
+    key: nodeKey(workspace.id, ''),
+    workspaceId: workspace.id,
+    name: workspace.title,
+    path: '',
+    kind: 'workspace',
+    depth: 0,
+    ignored: false,
+    children: null,
+    expanded: true,
+    loading: false,
+    error: null,
+  }
+}
+
+function pruneHiddenIgnored(nodes) {
+  const next = {}
+  const stack = Object.values(nodes)
+    .filter(node => node.kind === 'workspace')
+    .map(node => node.key)
+  while (stack.length > 0) {
+    const key = stack.pop()
+    const node = nodes[key]
+    if (node === undefined) continue
+    if (node.ignored) {
+      next[key] = { ...node, expanded: false, children: null, loading: false, error: null }
+      continue
+    }
+    next[key] = node
+    for (const childKey of node.children ?? []) stack.push(childKey)
+  }
+  return next
+}
+
+function pruneReachableNodes(nodes, workspaces) {
+  const next = {}
+  const stack = []
+  for (const workspace of workspaces) {
+    const key = nodeKey(workspace.id, '')
+    if (nodes[key] !== undefined) stack.push(key)
+  }
+  while (stack.length > 0) {
+    const key = stack.pop()
+    if (next[key] !== undefined) continue
+    const node = nodes[key]
+    if (node === undefined) continue
+    next[key] = node
+    for (const childKey of node.children ?? []) {
+      if (nodes[childKey] !== undefined) stack.push(childKey)
+    }
+  }
+  return next
+}
+
+function remapNodesForRename(nodes, workspaceId, oldPath, newPath) {
+  const oldPrefix = `${oldPath}/`
+  const mappings = []
+  for (const [key, node] of Object.entries(nodes)) {
+    if (node.workspaceId !== workspaceId || node.kind === 'workspace') continue
+    if (node.path !== oldPath && !node.path.startsWith(oldPrefix)) continue
+    const suffix = node.path.slice(oldPath.length)
+    const nextPath = `${newPath}${suffix}`
+    mappings.push({
+      oldKey: key,
+      newKey: nodeKey(workspaceId, nextPath),
+      nextPath,
+      node,
+      isRoot: node.path === oldPath,
+    })
+  }
+  if (mappings.length === 0) return nodes
+  const keyMap = new Map(mappings.map(item => [item.oldKey, item.newKey]))
+  const next = { ...nodes }
+  for (const item of mappings) delete next[item.oldKey]
+  for (const item of mappings) {
+    next[item.newKey] = {
+      ...item.node,
+      key: item.newKey,
+      path: item.nextPath,
+      name: item.isRoot ? baseNameOf(item.nextPath) : item.node.name,
+      children: item.node.children === null
+        ? null
+        : item.node.children.map(childKey => keyMap.get(childKey) ?? childKey),
+    }
+  }
+  const parentKey = nodeKey(workspaceId, parentPathOf(oldPath))
+  const parent = next[parentKey]
+  if (parent !== undefined && parent.children !== null) {
+    const oldChildKey = nodeKey(workspaceId, oldPath)
+    const newChildKey = nodeKey(workspaceId, newPath)
+    next[parentKey] = {
+      ...parent,
+      children: parent.children.map(childKey => (childKey === oldChildKey ? newChildKey : childKey)),
+    }
+  }
+  return next
+}
+
+/**
+ * 创建 CodeKit 控制器。
+ * @param {{
+ *   request: Function,
+ *   streamSearch?: Function,
+ *   requireAsync: (specifier: string) => Promise<any>,
+ *   t: (key: string, params?: object) => string,
+ *   initialLocale?: string,
+ *   notify?: ((text: string, success: boolean) => boolean) | null,
+ * }} deps 依赖注入。
+ */
+export function createController({
+  request,
+  streamSearch = apiStreamRequest,
+  requireAsync,
+  t,
+  initialLocale = 'zh',
+  notify = null,
+}) {
+  const storedWidth = storageGet(PREF_WIDTH)
+  const storedIgnored = storageGet(PREF_SHOW_IGNORED)
+  const storedSidebar = storageGet(PREF_SIDEBAR)
+  const storedEditorPref = normalizeEditorPreference(storageGet(PREF_EXTERNAL_EDITOR))
+
+  const store = createStore({
+    workspaces: [],
+    nodes: {},
+    tabs: [],
+    activeTabId: null,
+    files: {},
+    view: 'explorer',
+    sidebarVisible: storedSidebar !== '0',
+    sidebarWidth: storedWidth === null ? SIDEBAR_DEFAULT : clampSidebarWidth(storedWidth),
+    showIgnored: storedIgnored === '1',
+    loading: false,
+    booted: false,
+    error: null,
+    maxFileBytes: MAX_FILE_BYTES_FALLBACK,
+    largeFileBytes: LARGE_FILE_BYTES_FALLBACK,
+    ignoredDirectories: [],
+    pendingClose: null,
+    recentFiles: readRecentFiles(),
+    pathIndex: {
+      status: 'idle',
+      files: [],
+      revision: 0,
+      generatedAt: null,
+      building: false,
+      total: 0,
+      truncatedWorkspaces: [],
+      workspaceErrors: [],
+      error: null,
+      cacheError: null,
+    },
+    search: {
+      query: '',
+      replacement: '',
+      showReplace: false,
+      showFilters: false,
+      caseSensitive: false,
+      wholeWord: false,
+      regex: false,
+      preserveCase: false,
+      useIgnore: true,
+      include: '',
+      exclude: '',
+      scopeWorkspaceId: null,
+      scopePathPrefix: '',
+      status: 'idle',
+      groups: [],
+      totalMatches: 0,
+      totalFiles: 0,
+      truncated: false,
+      error: null,
+      notice: null,
+      warnings: [],
+      tool: null,
+      tookMs: null,
+      collapsedWorkspaces: {},
+      collapsedFiles: {},
+      replacing: false,
+      confirmReplaceAll: null,
+      focusTarget: 'query',
+      focusTick: 0,
+    },
+    contextMenu: null,
+    inlineEdit: null,
+    pendingDelete: null,
+    toasts: [],
+    treeFocusRequest: null,
+    editorSettings: {
+      open: false,
+      preference: storedEditorPref,
+      desktopService: false,
+      detected: [],
+      config: { configured: false, valid: true, error: null, label: null },
+      loading: false,
+      error: null,
+    },
+  })
+
+  let booted = false
+  let disposed = false
+  let bootPromise = null
+  let refreshPromise = null
+  let treeEpoch = 0
+  let treeAbort = null
+  let fileSequence = 0
+  const fileSequences = new Map()
+  const fileAborts = new Map()
+  const editorOwners = new Map()
+  const pendingRevealLines = new Map()
+  const pendingEditorFocus = new Set()
+  const pendingSearchMatches = new Map()
+  const ignoredSearchMatchIds = new Set()
+  const ignoredSearchFileIds = new Set()
+  const toastTimers = new Map()
+  let toastSequence = 0
+  let editorManager = null
+  let editorLocale = initialLocale === 'zh' ? 'zh' : 'en'
+  let editorDarkMode = detectDarkMode()
+  let editorRuntimePromise = null
+  let quickOpenRuntimePromise = null
+  let searchRuntimePromise = null
+  let pathIndexPromise = null
+  let pathIndexTimer = null
+  let pathIndexEpoch = 0
+  let releasePathIndexRequested = false
+  let searchRuntimeModule = null
+  let searchEpoch = 0
+  let searchAbort = null
+  let searchTimer = null
+  let searchFlushTimer = null
+
+  function loadEditorRuntime() {
+    if (editorRuntimePromise !== null) return editorRuntimePromise
+    if (typeof requireAsync !== 'function') return Promise.reject(new Error('编辑器模块加载不可用'))
+    editorRuntimePromise = Promise.resolve()
+      .then(() => requireAsync('./client.editor.js'))
+      .catch(error => {
+        editorRuntimePromise = null
+        throw error
+      })
+    return editorRuntimePromise
+  }
+
+  function loadQuickOpenRuntime() {
+    if (quickOpenRuntimePromise !== null) return quickOpenRuntimePromise
+    if (typeof requireAsync !== 'function') return Promise.reject(new Error('快速定位模块加载不可用'))
+    quickOpenRuntimePromise = Promise.resolve()
+      .then(() => requireAsync('./client.quickopen.js'))
+      .catch(error => {
+        quickOpenRuntimePromise = null
+        throw error
+      })
+    return quickOpenRuntimePromise
+  }
+
+  function loadSearchRuntime() {
+    if (searchRuntimePromise !== null) return searchRuntimePromise
+    if (typeof requireAsync !== 'function') return Promise.reject(new Error('搜索运行时加载不可用'))
+    searchRuntimePromise = Promise.resolve()
+      .then(() => requireAsync('./client.search.js'))
+      .catch(error => {
+        searchRuntimePromise = null
+        throw error
+      })
+    return searchRuntimePromise
+  }
+
+  function patchFile(id, patch) {
+    store.setState(prev => {
+      const file = prev.files[id]
+      if (file === undefined || !prev.tabs.some(tab => tab.id === id)) return {}
+      const patchValue = typeof patch === 'function' ? patch(file) : patch
+      if (patchValue === null || patchValue === undefined) return {}
+      return { files: { ...prev.files, [id]: { ...file, ...patchValue } } }
+    })
+  }
+
+  function setEditorLocale(locale) {
+    const next = typeof locale === 'string' && locale.toLowerCase().startsWith('zh') ? 'zh' : 'en'
+    editorLocale = next
+    if (editorManager !== null) editorManager.setLocale(next)
+  }
+
+  function setDarkMode(isDark) {
+    editorDarkMode = Boolean(isDark)
+    if (editorManager !== null && typeof editorManager.setDarkMode === 'function') {
+      editorManager.setDarkMode(editorDarkMode)
+    }
+  }
+
+  function ensureEditorManager(runtime) {
+    if (editorManager !== null) return editorManager
+    editorManager = runtime.createEditorWorkspace({
+      loadChunk: specifier => requireAsync(specifier),
+      getLocale: () => editorLocale,
+      darkMode: editorDarkMode,
+      onDirtyChange: (id, dirty) => {
+        patchFile(id, file => (file.dirty === dirty ? null : { dirty }))
+      },
+    })
+    return editorManager
+  }
+
+  // ------------------------------------------------------------ Toast 提示
+
+  function dismissToast(id) {
+    const timer = toastTimers.get(id)
+    if (timer !== undefined) {
+      clearTimeout(timer)
+      toastTimers.delete(id)
+    }
+    store.setState(prev => {
+      const next = prev.toasts.filter(item => item.id !== id)
+      return next.length === prev.toasts.length ? {} : { toasts: next }
+    })
+  }
+
+  function flashFileNotice(text, tone = 'info') {
+    if (disposed || typeof text !== 'string' || text.length === 0) return
+    const normalizedTone = tone === 'error' ? 'error' : (tone === 'success' ? 'success' : 'info')
+    if (typeof notify === 'function') {
+      try {
+        if (notify(text, normalizedTone === 'success') === true) return
+      } catch {
+        // 原生通知不可用时退回面板悬浮 Toast。
+      }
+    }
+    toastSequence += 1
+    const id = toastSequence
+    store.setState(prev => ({
+      toasts: [...prev.toasts.slice(-3), { id, text, tone: normalizedTone }],
+    }))
+    const timer = setTimeout(() => {
+      toastTimers.delete(id)
+      if (!disposed) dismissToast(id)
+    }, normalizedTone === 'error' ? 6000 : 3500)
+    timer.unref?.()
+    toastTimers.set(id, timer)
+  }
+
+  function clearFileNotice() {
+    for (const timer of toastTimers.values()) clearTimeout(timer)
+    toastTimers.clear()
+    if (store.getState().toasts.length > 0) store.setState({ toasts: [] })
+  }
+
+  // ------------------------------------------------------------ 路径索引
+
+  function pathIndexStateFrom(data, previous) {
+    const omitted = data?.filesOmitted === true || data?.unchanged === true
+    let files = previous.files
+    if (!omitted && Array.isArray(data?.files)) {
+      files = []
+      for (const item of data.files) {
+        if (item === null || typeof item !== 'object') continue
+        if (typeof item.workspaceId !== 'string' || typeof item.relativePath !== 'string' || typeof item.fileName !== 'string') continue
+        files.push({
+          workspaceId: item.workspaceId,
+          relativePath: item.relativePath,
+          fileName: item.fileName,
+          lowerFileName: item.fileName.toLowerCase(),
+        })
+      }
+    }
+    const stats = data?.stats !== null && typeof data?.stats === 'object' ? data.stats : {}
+    const truncatedWorkspaces = Array.isArray(stats.truncatedWorkspaces)
+      ? stats.truncatedWorkspaces.filter(item => typeof item === 'string')
+      : []
+    const workspaceErrors = []
+    if (Array.isArray(stats.workspaceErrors)) {
+      for (const item of stats.workspaceErrors) {
+        if (item === null || typeof item !== 'object') continue
+        if (typeof item.workspaceId !== 'string' || typeof item.message !== 'string') continue
+        workspaceErrors.push({ workspaceId: item.workspaceId, message: item.message })
+      }
+    }
+    const building = data?.building === true
+    const total = omitted && Number.isFinite(stats.total) ? stats.total : files.length
+    return {
+      status: building && files.length === 0 ? 'loading' : 'ready',
+      files,
+      revision: Number.isSafeInteger(data?.revision) ? data.revision : previous.revision,
+      generatedAt: Number.isFinite(data?.generatedAt) ? data.generatedAt : previous.generatedAt,
+      building,
+      total,
+      truncatedWorkspaces,
+      workspaceErrors,
+      error: typeof data?.error === 'string' && data.error.length > 0 ? data.error : null,
+      cacheError: typeof data?.cacheError === 'string' && data.cacheError.length > 0 ? data.cacheError : null,
+    }
+  }
+
+  function schedulePathIndexPoll(epoch) {
+    if (pathIndexTimer !== null) clearTimeout(pathIndexTimer)
+    pathIndexTimer = setTimeout(() => {
+      pathIndexTimer = null
+      if (!disposed && epoch === pathIndexEpoch) void loadPathIndex({ acquire: false, metadataOnly: true })
+    }, PATH_INDEX_POLL_MS)
+  }
+
+  function clearPathIndexState() {
+    const current = store.getState().pathIndex
+    if (current.files.length === 0 && current.status === 'idle' && current.building !== true) return
+    store.setState(prev => ({
+      pathIndex: {
+        ...prev.pathIndex,
+        status: 'idle',
+        files: [],
+        building: false,
+        total: 0,
+        truncatedWorkspaces: [],
+        workspaceErrors: [],
+        error: null,
+        cacheError: null,
+      },
+    }))
+  }
+
+  function settlePathIndexRelease() {
+    if (!releasePathIndexRequested) return
+    if (pathIndexPromise !== null || store.getState().pathIndex.building === true) return
+    releasePathIndexRequested = false
+    clearPathIndexState()
+  }
+
+  async function prefetchPathIndex() {
+    if (disposed || pathIndexPromise !== null) return
+    try {
+      await request('pathIndex', { includeFiles: false })
+    } catch {
+      // 预取只用于触发宿主缓存读取与后台重建。
+    }
+  }
+
+  function releasePathIndex() {
+    if (disposed) return
+    if (pathIndexPromise !== null || store.getState().pathIndex.building === true) {
+      releasePathIndexRequested = true
+      return
+    }
+    releasePathIndexRequested = false
+    clearPathIndexState()
+  }
+
+  async function loadPathIndex(options = {}) {
+    if (disposed) return null
+    if (options?.acquire !== false) releasePathIndexRequested = false
+    if (pathIndexPromise !== null) return pathIndexPromise
+    if (pathIndexTimer !== null) {
+      clearTimeout(pathIndexTimer)
+      pathIndexTimer = null
+    }
+    const epoch = pathIndexEpoch
+    const current = store.getState().pathIndex
+    const hasLocalFiles = current.files.length > 0
+    const metadataOnly = options?.metadataOnly === true
+    if (current.status === 'idle') {
+      store.setState(prev => ({ pathIndex: { ...prev.pathIndex, status: 'loading' } }))
+    }
+    const payload = {}
+    if (metadataOnly) {
+      payload.includeFiles = false
+      if (hasLocalFiles) payload.sinceRevision = current.revision
+    } else if (hasLocalFiles && Number.isSafeInteger(current.revision)) {
+      payload.sinceRevision = current.revision
+    }
+    const pending = (async () => {
+      try {
+        const data = await request('pathIndex', payload)
+        if (disposed || epoch !== pathIndexEpoch) return store.getState().pathIndex
+        let next = null
+        store.setState(prev => {
+          next = pathIndexStateFrom(data, prev.pathIndex)
+          return { pathIndex: next }
+        })
+        if (next?.building === true) {
+          schedulePathIndexPoll(epoch)
+        } else if (metadataOnly && !releasePathIndexRequested && (next?.files.length === 0 || (Number.isSafeInteger(data?.revision) && data.revision !== current.revision))) {
+          // 后台构建结束或 revision 前进后，只拉一次完整文件列表。
+          const full = await request('pathIndex', hasLocalFiles ? { sinceRevision: current.revision } : {})
+          if (!disposed && epoch === pathIndexEpoch) {
+            store.setState(prev => {
+              next = pathIndexStateFrom(full, prev.pathIndex)
+              return { pathIndex: next }
+            })
+          }
+        }
+        return next
+      } catch (error) {
+        if (disposed || epoch !== pathIndexEpoch) return store.getState().pathIndex
+        let next = null
+        store.setState(prev => {
+          next = {
+            ...prev.pathIndex,
+            status: prev.pathIndex.files.length > 0 ? 'ready' : 'error',
+            building: false,
+            error: errorText(error),
+          }
+          return { pathIndex: next }
+        })
+        return next
+      } finally {
+        if (pathIndexPromise === pending) {
+          pathIndexPromise = null
+          settlePathIndexRelease()
+        }
+      }
+    })()
+    pathIndexPromise = pending
+    return pending
+  }
+
+  async function refreshPathIndex() {
+    if (disposed) return null
+    releasePathIndexRequested = false
+    pathIndexEpoch += 1
+    const epoch = pathIndexEpoch
+    if (pathIndexTimer !== null) {
+      clearTimeout(pathIndexTimer)
+      pathIndexTimer = null
+    }
+    if (pathIndexPromise !== null) await pathIndexPromise.catch(() => {})
+    if (disposed || epoch !== pathIndexEpoch) return store.getState().pathIndex
+    store.setState(prev => ({
+      pathIndex: {
+        ...prev.pathIndex,
+        building: true,
+        status: prev.pathIndex.files.length > 0 ? 'ready' : 'loading',
+        error: null,
+      },
+    }))
+    try {
+      const data = await request('refreshPathIndex', {})
+      if (disposed || epoch !== pathIndexEpoch) return store.getState().pathIndex
+      let next = null
+      store.setState(prev => {
+        next = pathIndexStateFrom(data, prev.pathIndex)
+        return { pathIndex: next }
+      })
+      settlePathIndexRelease()
+      return next
+    } catch (error) {
+      if (disposed || epoch !== pathIndexEpoch) return store.getState().pathIndex
+      let next = null
+      store.setState(prev => {
+        next = {
+          ...prev.pathIndex,
+          status: prev.pathIndex.files.length > 0 ? 'ready' : 'error',
+          building: false,
+          error: errorText(error),
+        }
+        return { pathIndex: next }
+      })
+      settlePathIndexRelease()
+      return next
+    }
+  }
+
+  // ------------------------------------------------------------ MRU & 定位
+
+  function recordRecentFile(workspaceId, relativePath, fileName) {
+    if (disposed) return
+    const key = nodeKey(workspaceId, relativePath)
+    const previous = store.getState().recentFiles
+    const next = [
+      { workspaceId, relativePath, fileName, openedAt: Date.now() },
+      ...previous.filter(item => nodeKey(item.workspaceId, item.relativePath) !== key),
+    ].slice(0, RECENT_LIMIT)
+    store.setState({ recentFiles: next })
+    writeRecentFiles(next)
+  }
+
+  function applyPendingRevealLine(id) {
+    const line = pendingRevealLines.get(id)
+    if (line === undefined) return
+    const state = store.getState()
+    if (!state.tabs.some(tab => tab.id === id)) {
+      pendingRevealLines.delete(id)
+      return
+    }
+    const file = state.files[id]
+    if (file?.status === 'text' && file.editorReady === true && editorManager !== null) {
+      if (editorManager.revealLine(id, line) !== false) pendingRevealLines.delete(id)
+      return
+    }
+    if (file !== undefined && (file.status === 'error' || file.status === 'binary' || file.status === 'too-large'
+      || (file.status === 'text' && file.editorError !== null && file.editorError !== undefined))) {
+      pendingRevealLines.delete(id)
+    }
+  }
+
+  function applyPendingEditorFocus(id) {
+    if (!pendingEditorFocus.has(id)) return false
+    const state = store.getState()
+    const tab = state.tabs.find(item => item.id === id)
+    const file = state.files[id]
+    if (tab === undefined) {
+      pendingEditorFocus.delete(id)
+      return false
+    }
+    if (file?.status === 'text' && file.editorReady === true && editorManager !== null) {
+      if (editorManager.focus(id) === true) {
+        pendingEditorFocus.delete(id)
+        return true
+      }
+      return false
+    }
+    if (file !== undefined && (file.status === 'error' || file.status === 'binary' || file.status === 'too-large'
+      || (file.status === 'text' && file.editorError !== null && file.editorError !== undefined))) {
+      pendingEditorFocus.delete(id)
+    }
+    return false
+  }
+
+  function applyPendingSearchMatch(id) {
+    const pending = pendingSearchMatches.get(id)
+    if (pending === undefined) return false
+    const state = store.getState()
+    const tab = state.tabs.find(item => item.id === id)
+    const file = state.files[id]
+    if (tab === undefined) {
+      pendingSearchMatches.delete(id)
+      return false
+    }
+    if (file?.status === 'text' && file.editorReady === true && editorManager !== null) {
+      const applied = typeof editorManager.highlightMatch === 'function'
+        ? editorManager.highlightMatch(id, pending.lineNumber, pending.start, pending.end) !== false
+        : editorManager.revealLine(id, pending.lineNumber) !== false
+      if (applied) pendingSearchMatches.delete(id)
+      return applied
+    }
+    if (file !== undefined && (file.status === 'error' || file.status === 'binary' || file.status === 'too-large'
+      || (file.status === 'text' && file.editorError !== null && file.editorError !== undefined))) {
+      pendingSearchMatches.delete(id)
+    }
+    return false
+  }
+
+  function notifyEditorMounted(id) {
+    applyPendingSearchMatch(id)
+    applyPendingEditorFocus(id)
+  }
+
+  function getEditorSelection() {
+    const state = store.getState()
+    const activeId = state.activeTabId
+    if (activeId === null || editorManager === null) return ''
+    const file = state.files[activeId]
+    if (file?.status !== 'text' || file.editorReady !== true) return ''
+    if (typeof editorManager.getSelectedText !== 'function') return ''
+    return editorManager.getSelectedText(activeId)
+  }
+
+  function jumpToLine(tabId, line) {
+    const numeric = Number(line)
+    if (!Number.isFinite(numeric) || numeric < 1) return false
+    const state = store.getState()
+    if (!state.tabs.some(tab => tab.id === tabId)) return false
+    pendingRevealLines.set(tabId, Math.trunc(numeric))
+    applyPendingRevealLine(tabId)
+    return true
+  }
+
+  async function openQuickFile(entry, line = null) {
+    if (disposed || entry === null || typeof entry !== 'object') return false
+    if (typeof entry.workspaceId !== 'string' || typeof entry.relativePath !== 'string' || typeof entry.fileName !== 'string') return false
+    const id = nodeKey(entry.workspaceId, entry.relativePath)
+    const numeric = Number(line)
+    if (Number.isFinite(numeric) && numeric >= 1) pendingRevealLines.set(id, Math.trunc(numeric))
+    pendingEditorFocus.add(id)
+    await openFile({
+      kind: 'file',
+      workspaceId: entry.workspaceId,
+      path: entry.relativePath,
+      name: entry.fileName,
+    })
+    applyPendingRevealLine(id)
+    const loaded = store.getState().files[id]
+    if (loaded?.status === 'text') applyPendingEditorFocus(id)
+    else if (loaded !== undefined) pendingEditorFocus.delete(id)
+    return true
+  }
+
+  async function openSearchMatch(match) {
+    if (disposed || match === null || typeof match !== 'object') return false
+    if (typeof match.workspaceId !== 'string' || typeof match.relativePath !== 'string' || typeof match.fileName !== 'string') return false
+    const id = nodeKey(match.workspaceId, match.relativePath)
+    pendingSearchMatches.set(id, {
+      lineNumber: Number(match.lineNumber) || 1,
+      start: Number(match.start) || 0,
+      end: Number(match.end) || 0,
+    })
+    pendingEditorFocus.add(id)
+    await openFile({
+      kind: 'file',
+      workspaceId: match.workspaceId,
+      path: match.relativePath,
+      name: match.fileName,
+    })
+    applyPendingSearchMatch(id)
+    const loaded = store.getState().files[id]
+    if (loaded?.status === 'text') applyPendingEditorFocus(id)
+    else if (loaded !== undefined) {
+      pendingEditorFocus.delete(id)
+      pendingSearchMatches.delete(id)
+    }
+    return true
+  }
+
+  // ------------------------------------------------------------ 全局搜索与替换
+
+  async function ensureSearchRuntime() {
+    if (searchRuntimeModule !== null) return searchRuntimeModule
+    const module = await loadSearchRuntime()
+    searchRuntimeModule = module
+    return module
+  }
+
+  function cancelActiveSearch() {
+    ignoredSearchMatchIds.clear()
+    ignoredSearchFileIds.clear()
+    searchEpoch += 1
+    if (searchTimer !== null) {
+      clearTimeout(searchTimer)
+      searchTimer = null
+    }
+    if (searchFlushTimer !== null) {
+      clearTimeout(searchFlushTimer)
+      searchFlushTimer = null
+    }
+    if (searchAbort !== null) {
+      searchAbort.abort()
+      searchAbort = null
+    }
+  }
+
+  function scheduleSearch() {
+    if (disposed) return
+    cancelActiveSearch()
+    const query = store.getState().search.query
+    if (query.length === 0) {
+      store.setState(prev => ({
+        search: {
+          ...prev.search,
+          status: 'idle',
+          groups: [],
+          totalMatches: 0,
+          totalFiles: 0,
+          truncated: false,
+          error: null,
+          notice: null,
+          tool: null,
+          tookMs: null,
+          collapsedWorkspaces: {},
+          collapsedFiles: {},
+        },
+      }))
+      return
+    }
+    store.setState(prev => ({
+      search: {
+        ...prev.search,
+        status: 'searching',
+        groups: [],
+        totalMatches: 0,
+        totalFiles: 0,
+        truncated: false,
+        error: null,
+        notice: null,
+        warnings: [],
+        tool: null,
+        tookMs: null,
+        collapsedWorkspaces: {},
+        collapsedFiles: {},
+        confirmReplaceAll: null,
+      },
+    }))
+    searchTimer = setTimeout(() => {
+      searchTimer = null
+      void runSearch()
+    }, SEARCH_DEBOUNCE_MS)
+  }
+
+  function searchRequestOptions(search) {
+    return {
+      query: search.query,
+      caseSensitive: search.caseSensitive === true,
+      wholeWord: search.wholeWord === true,
+      regex: search.regex === true,
+      include: search.include,
+      exclude: search.exclude,
+      useIgnore: search.useIgnore !== false,
+      scopeWorkspaceId: search.scopeWorkspaceId ?? null,
+      scopePathPrefix: search.scopePathPrefix ?? '',
+    }
+  }
+
+  async function runSearch() {
+    if (disposed) return null
+    cancelActiveSearch()
+    const epoch = searchEpoch
+    const abort = new AbortController()
+    searchAbort = abort
+    const snapshot = store.getState()
+    const search = snapshot.search
+    const scopeWorkspaceId = typeof search.scopeWorkspaceId === 'string' && search.scopeWorkspaceId.length > 0
+      ? search.scopeWorkspaceId
+      : null
+    const scopePathPrefix = typeof search.scopePathPrefix === 'string' ? search.scopePathPrefix : ''
+    if (search.query.length === 0) {
+      searchAbort = null
+      return null
+    }
+    const finish = () => {
+      if (searchAbort === abort) searchAbort = null
+    }
+    let runtime
+    try {
+      runtime = await ensureSearchRuntime()
+    } catch (error) {
+      finish()
+      if (epoch !== searchEpoch || disposed) return null
+      store.setState(prev => ({
+        search: { ...prev.search, status: 'error', error: t('searchRuntimeError', { message: errorText(error) }) },
+      }))
+      return null
+    }
+    if (disposed || epoch !== searchEpoch) {
+      finish()
+      return null
+    }
+    let compiled
+    try {
+      compiled = runtime.compileSearchPattern({
+        query: search.query,
+        caseSensitive: search.caseSensitive,
+        wholeWord: search.wholeWord,
+        regex: search.regex,
+      })
+    } catch (error) {
+      finish()
+      store.setState(prev => ({
+        search: { ...prev.search, status: 'error', error: t('searchFailed', { message: errorText(error) }) },
+      }))
+      return null
+    }
+    if (compiled === null) {
+      finish()
+      return null
+    }
+    const filters = runtime.parseSearchFilters(search.include, search.exclude)
+    const workspaceOrder = new Map(snapshot.workspaces.map((workspace, index) => [workspace.id, index]))
+    const workspaceTitles = new Map(snapshot.workspaces.map(workspace => [workspace.id, workspace.title]))
+    const knownWorkspaceNames = new Set()
+    for (const workspace of snapshot.workspaces) {
+      knownWorkspaceNames.add(String(workspace.title).toLowerCase())
+      knownWorkspaceNames.add(String(workspace.id).toLowerCase())
+    }
+    const unknownWorkspaces = [
+      ...filters.workspaceNames,
+      ...(scopeWorkspaceId !== null && !knownWorkspaceNames.has(scopeWorkspaceId.toLowerCase()) ? [scopeWorkspaceId] : []),
+    ].filter(name => !knownWorkspaceNames.has(name.toLowerCase()))
+    if (unknownWorkspaces.length > 0) {
+      finish()
+      store.setState(prev => ({
+        search: {
+          ...prev.search,
+          status: 'error',
+          groups: [],
+          totalMatches: 0,
+          totalFiles: 0,
+          truncated: false,
+          error: t('searchUnknownWorkspace', { names: unknownWorkspaces.join('、') }),
+          notice: null,
+          warnings: [],
+          tool: null,
+          tookMs: null,
+        },
+      }))
+      return null
+    }
+    const workspaceMap = new Map()
+    const uniqueFiles = new Set()
+    let totalMatches = 0
+    const addMatch = event => {
+      if (event === null || typeof event !== 'object') return false
+      const workspaceId = event.workspaceId
+      const relativePath = event.relativePath
+      if (typeof workspaceId !== 'string' || typeof relativePath !== 'string') return false
+      const workspaceTitle = workspaceTitles.get(workspaceId) ?? workspaceId
+      let workspace = workspaceMap.get(workspaceId)
+      if (workspace === undefined) {
+        workspace = { workspaceId, workspaceTitle, count: 0, files: new Map() }
+        workspaceMap.set(workspaceId, workspace)
+      }
+      const fileId = nodeKey(workspaceId, relativePath)
+      let file = workspace.files.get(fileId)
+      if (file === undefined) {
+        file = {
+          id: fileId,
+          workspaceId,
+          workspaceTitle,
+          relativePath,
+          fileName: relativePath.slice(relativePath.lastIndexOf('/') + 1),
+          count: 0,
+          matches: [],
+        }
+        workspace.files.set(fileId, file)
+      }
+      const lineNumber = Number(event.lineNumber) || 0
+      const start = Number(event.start) || 0
+      const end = Number(event.end) || 0
+      const rawLineText = typeof event.lineText === 'string' ? event.lineText : ''
+      let lineText = rawLineText
+      let clipStart = Number.isFinite(event.clipStart) ? Math.max(0, Math.trunc(event.clipStart)) : null
+      let lineLength = Number.isFinite(event.lineLength) ? Math.max(0, Math.trunc(event.lineLength)) : null
+      let matchText = typeof event.matchText === 'string' ? event.matchText : ''
+      let matchTextTruncated = event.matchTextTruncated === true
+      if (clipStart === null || lineLength === null) {
+        const snippet = runtime.makeMatchSnippet(rawLineText, start, end)
+        lineText = snippet.lineText
+        clipStart = snippet.clipStart
+        lineLength = snippet.lineLength
+        matchText = snippet.matchText
+        matchTextTruncated = snippet.matchTextTruncated
+      }
+      lineLength = Math.max(lineLength, clipStart + lineText.length)
+      file.matches.push({
+        id: `${fileId}\u0000${lineNumber}\u0000${start}\u0000${end}`,
+        workspaceId,
+        workspaceTitle,
+        relativePath,
+        fileName: file.fileName,
+        lineNumber,
+        column: start + 1,
+        start,
+        end,
+        lineText,
+        clipStart,
+        lineLength,
+        matchText,
+        matchTextTruncated,
+      })
+      file.count += 1
+      workspace.count += 1
+      uniqueFiles.add(fileId)
+      totalMatches += 1
+      return true
+    }
+    const makeGroups = () => [...workspaceMap.values()]
+      .sort((left, right) => {
+        const a = workspaceOrder.get(left.workspaceId) ?? Number.MAX_SAFE_INTEGER
+        const b = workspaceOrder.get(right.workspaceId) ?? Number.MAX_SAFE_INTEGER
+        return a !== b ? a - b : left.workspaceTitle.localeCompare(right.workspaceTitle)
+      })
+      .map(workspace => ({
+        workspaceId: workspace.workspaceId,
+        workspaceTitle: workspace.workspaceTitle,
+        count: workspace.count,
+        files: [...workspace.files.values()]
+          .map(file => ({
+            ...file,
+            matches: [...file.matches].sort((a, b) => (a.lineNumber - b.lineNumber) || (a.start - b.start)),
+          }))
+          .sort((left, right) => left.relativePath.toLowerCase().localeCompare(right.relativePath.toLowerCase())),
+      }))
+    const publish = (status, extra = {}) => {
+      if (disposed || epoch !== searchEpoch) return
+      store.setState(prev => ({
+        search: {
+          ...prev.search,
+          status,
+          groups: makeGroups(),
+          totalMatches,
+          totalFiles: uniqueFiles.size,
+          ...extra,
+        },
+      }))
+    }
+    const openTexts = []
+    const skipFiles = []
+    for (const tab of snapshot.tabs) {
+      const file = snapshot.files[tab.id]
+      if (file?.status !== 'text') continue
+      if (file.editorReady !== true || editorManager === null || typeof editorManager.getRawText !== 'function') continue
+      const raw = editorManager.getRawText(tab.id)
+      if (typeof raw === 'string') {
+        openTexts.push({ tab, text: raw })
+        skipFiles.push({ workspaceId: tab.workspaceId, relativePath: tab.path })
+      }
+    }
+    let localTruncated = false
+    localLoop:
+    for (const { tab, text } of openTexts) {
+      if (scopeWorkspaceId !== null && tab.workspaceId !== scopeWorkspaceId) continue
+      if (scopePathPrefix !== '' && !tab.path.startsWith(scopePathPrefix)) continue
+      if (!runtime.workspaceMatchesFilters(tab.workspaceId, workspaceTitles.get(tab.workspaceId) ?? tab.workspaceId, filters)) continue
+      if (!runtime.pathMatchesFilters(tab.path, filters)) continue
+      const lines = text.split(/\r\n|\n|\r/u)
+      for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
+        if (epoch !== searchEpoch || disposed) return null
+        const line = lines[lineIndex]
+        for (const match of runtime.findMatchesInLine(line, compiled)) {
+          if (match.end <= match.start) continue
+          if (totalMatches >= SEARCH_RESULT_LIMIT) {
+            localTruncated = true
+            break localLoop
+          }
+          addMatch({
+            workspaceId: tab.workspaceId,
+            relativePath: tab.path,
+            lineNumber: lineIndex + 1,
+            start: match.start,
+            end: match.end,
+            lineText: line,
+            matchText: match.text,
+          })
+        }
+      }
+    }
+    if (totalMatches >= SEARCH_RESULT_LIMIT) localTruncated = true
+    publish('searching', {
+      error: null,
+      notice: null,
+      truncated: localTruncated,
+      warnings: [],
+      tool: null,
+      tookMs: null,
+      collapsedWorkspaces: {},
+      collapsedFiles: {},
+    })
+    if (localTruncated) {
+      finish()
+      publish('done', { truncated: true, tool: 'node', tookMs: 0 })
+      return null
+    }
+    const remaining = Math.max(0, SEARCH_RESULT_LIMIT - totalMatches)
+    let hostDone = null
+    let streamError = null
+    const scheduleFlush = () => {
+      if (searchFlushTimer !== null) return
+      searchFlushTimer = setTimeout(() => {
+        searchFlushTimer = null
+        if (epoch === searchEpoch && !disposed) publish('searching')
+      }, SEARCH_FLUSH_MS)
+    }
+    try {
+      await streamSearch('searchText', {
+        ...searchRequestOptions(search),
+        skipFiles,
+        maxResults: remaining,
+      }, {
+        signal: abort.signal,
+        onEvent: event => {
+          if (epoch !== searchEpoch || disposed) return
+          if (event?.type === 'match') {
+            if (totalMatches < SEARCH_RESULT_LIMIT && addMatch(event)) scheduleFlush()
+          } else if (event?.type === 'done') {
+            hostDone = event
+          } else if (event?.type === 'error') {
+            streamError = new Error(typeof event.message === 'string' ? event.message : '搜索流返回错误')
+          }
+        },
+      })
+      if (searchFlushTimer !== null) {
+        clearTimeout(searchFlushTimer)
+        searchFlushTimer = null
+      }
+      if (epoch !== searchEpoch || disposed) {
+        finish()
+        return null
+      }
+      if (streamError !== null) throw streamError
+      finish()
+      publish('done', {
+        truncated: localTruncated || hostDone?.truncated === true || totalMatches >= SEARCH_RESULT_LIMIT,
+        error: null,
+        warnings: Array.isArray(hostDone?.errors) ? hostDone.errors : [],
+        tool: hostDone?.tool ?? 'node',
+        tookMs: Number.isFinite(hostDone?.tookMs) ? hostDone.tookMs : 0,
+      })
+      return null
+    } catch (error) {
+      if (searchFlushTimer !== null) {
+        clearTimeout(searchFlushTimer)
+        searchFlushTimer = null
+      }
+      finish()
+      if (epoch !== searchEpoch || disposed || error?.name === 'AbortError') return null
+      publish('error', { error: t('searchFailed', { message: errorText(error) }), truncated: false })
+      return null
+    }
+  }
+
+  function setSearchField(field, value) {
+    if (field !== 'query' && field !== 'replacement' && field !== 'include' && field !== 'exclude') return
+    if (store.getState().search.replacing) return
+    const text = typeof value === 'string' ? value : String(value ?? '')
+    store.setState(prev => ({
+      search: {
+        ...prev.search,
+        [field]: text,
+        notice: field === 'replacement' ? prev.search.notice : null,
+        error: field === 'replacement' ? prev.search.error : null,
+      },
+    }))
+    if (field !== 'replacement') scheduleSearch()
+  }
+
+  function toggleSearchOption(option) {
+    const allowed = new Set(['caseSensitive', 'wholeWord', 'regex', 'preserveCase', 'useIgnore', 'showReplace', 'showFilters'])
+    if (!allowed.has(option)) return
+    if (store.getState().search.replacing) return
+    store.setState(prev => ({
+      search: { ...prev.search, [option]: prev.search[option] !== true },
+    }))
+    if (option !== 'preserveCase' && option !== 'showReplace' && option !== 'showFilters') scheduleSearch()
+  }
+
+  function setSearchPanelOption(option, value) {
+    if (option !== 'showReplace' && option !== 'showFilters') return
+    store.setState(prev => ({ search: { ...prev.search, [option]: Boolean(value) } }))
+  }
+
+  function openSearchPanel({ replace = false, prefill = null } = {}) {
+    const normalized = typeof prefill === 'string' ? prefill.replace(/\r\n|\r|\n/gu, ' ') : ''
+    const selected = normalized.length > 0 ? normalized.slice(0, 1024) : null
+    store.setState(prev => ({
+      view: 'search',
+      sidebarVisible: true,
+      search: {
+        ...prev.search,
+        ...(replace ? { showReplace: true } : {}),
+        ...(selected !== null ? { query: selected, notice: null, error: null } : {}),
+        focusTarget: replace ? 'replace' : 'query',
+        focusTick: prev.search.focusTick + 1,
+      },
+    }))
+    storageSet(PREF_SIDEBAR, '1')
+    if (selected !== null) scheduleSearch()
+  }
+
+  function focusSearchInput(target = 'query') {
+    store.setState(prev => ({
+      view: 'search',
+      sidebarVisible: true,
+      search: {
+        ...prev.search,
+        ...(target === 'replace' ? { showReplace: true } : {}),
+        focusTarget: target === 'replace' ? 'replace' : 'query',
+        focusTick: prev.search.focusTick + 1,
+      },
+    }))
+    storageSet(PREF_SIDEBAR, '1')
+  }
+
+  function clearSearchResults() {
+    cancelActiveSearch()
+    store.setState(prev => ({
+      search: {
+        ...prev.search,
+        status: 'idle',
+        groups: [],
+        totalMatches: 0,
+        totalFiles: 0,
+        truncated: false,
+        error: null,
+        notice: null,
+        warnings: [],
+        tool: null,
+        tookMs: null,
+        collapsedWorkspaces: {},
+        collapsedFiles: {},
+        confirmReplaceAll: null,
+      },
+    }))
+  }
+
+  function toggleSearchWorkspace(workspaceId) {
+    store.setState(prev => ({
+      search: {
+        ...prev.search,
+        collapsedWorkspaces: {
+          ...prev.search.collapsedWorkspaces,
+          [workspaceId]: prev.search.collapsedWorkspaces[workspaceId] !== true,
+        },
+      },
+    }))
+  }
+
+  function toggleSearchFile(fileId) {
+    store.setState(prev => {
+      const collapsed = prev.search.collapsedFiles[fileId] !== false
+      return {
+        search: {
+          ...prev.search,
+          collapsedFiles: { ...prev.search.collapsedFiles, [fileId]: !collapsed },
+        },
+      }
+    })
+  }
+
+  function setAllSearchCollapsed(collapsed) {
+    store.setState(prev => {
+      const collapsedWorkspaces = {}
+      const collapsedFiles = {}
+      for (const group of prev.search.groups) {
+        collapsedWorkspaces[group.workspaceId] = collapsed
+        for (const file of group.files) collapsedFiles[file.id] = collapsed
+      }
+      return { search: { ...prev.search, collapsedWorkspaces, collapsedFiles } }
+    })
+  }
+
+  function recomputeSearchGroups(groups) {
+    const normalized = []
+    let totalMatches = 0
+    const fileIds = new Set()
+    for (const group of groups) {
+      if (group.files.length === 0) continue
+      let count = 0
+      for (const file of group.files) {
+        fileIds.add(file.id)
+        count += file.count
+        totalMatches += file.count
+      }
+      normalized.push({ ...group, count })
+    }
+    return { groups: normalized, totalMatches, totalFiles: fileIds.size }
+  }
+
+  function removeSearchMatchById(matchId, fileId = null, notice = null) {
+    store.setState(prev => {
+      const groups = prev.search.groups.map(group => ({
+        ...group,
+        files: group.files.map(file => {
+          const matches = file.matches.filter(match => match.id !== matchId)
+          return { ...file, matches, count: matches.length }
+        }).filter(file => file.matches.length > 0),
+      }))
+      const totals = recomputeSearchGroups(groups)
+      return {
+        search: {
+          ...prev.search,
+          ...totals,
+          status: totals.totalMatches > 0 ? prev.search.status : 'done',
+          notice: notice ?? prev.search.notice,
+        },
+      }
+    })
+    if (fileId !== null) ignoredSearchFileIds.add(fileId)
+  }
+
+  function removeSearchFileById(fileId, notice = null) {
+    ignoredSearchFileIds.delete(fileId)
+    store.setState(prev => {
+      const groups = prev.search.groups.map(group => ({
+        ...group,
+        files: group.files.filter(file => file.id !== fileId),
+      }))
+      const totals = recomputeSearchGroups(groups)
+      return {
+        search: {
+          ...prev.search,
+          ...totals,
+          status: totals.totalMatches > 0 ? prev.search.status : 'done',
+          notice: notice ?? prev.search.notice,
+        },
+      }
+    })
+  }
+
+  function removeSearchFilesByIds(removedSet, notice = null) {
+    for (const id of removedSet) ignoredSearchFileIds.delete(id)
+    store.setState(prev => {
+      const groups = prev.search.groups.map(group => ({
+        ...group,
+        files: group.files.filter(file => !removedSet.has(file.id)),
+      }))
+      const totals = recomputeSearchGroups(groups)
+      return {
+        search: {
+          ...prev.search,
+          ...totals,
+          status: totals.totalMatches > 0 ? prev.search.status : 'idle',
+          notice: notice ?? prev.search.notice,
+        },
+      }
+    })
+  }
+
+  function openDocumentForReplacement(workspaceId, relativePath) {
+    const state = store.getState()
+    const id = nodeKey(workspaceId, relativePath)
+    const tab = state.tabs.find(item => item.id === id)
+    const file = state.files[id]
+    if (tab === undefined) return null
+    if (file?.status !== 'text' || file.editorReady !== true || editorManager === null
+      || typeof editorManager.getRawText !== 'function' || typeof editorManager.setText !== 'function') {
+      return { blocked: true, id }
+    }
+    const raw = editorManager.getRawText(id)
+    return typeof raw === 'string' ? { id, raw } : { blocked: true, id }
+  }
+
+  function applyOpenReplacement(openDoc, mode, payload = null) {
+    const search = store.getState().search
+    if (searchRuntimeModule === null) throw new Error('搜索运行时尚未加载')
+    const compiled = searchRuntimeModule.compileSearchPattern({
+      query: search.query,
+      caseSensitive: search.caseSensitive,
+      wholeWord: search.wholeWord,
+      regex: search.regex,
+    })
+    if (compiled === null) return { changed: false, replacements: 0 }
+    let result
+    if (mode === 'single') {
+      result = searchRuntimeModule.replaceSingleInText(
+        openDoc.raw,
+        compiled,
+        payload.lineNumber,
+        payload.start,
+        payload.end,
+        search.replacement,
+        search.preserveCase,
+        payload.matchTextTruncated === true ? undefined : payload.matchText,
+      )
+    } else if (mode === 'matches') {
+      const targets = (payload ?? []).map(item => ({
+        lineNumber: item.lineNumber,
+        start: item.start,
+        end: item.end,
+        expectedText: item.matchTextTruncated === true ? undefined : item.matchText,
+      }))
+      result = searchRuntimeModule.replaceMatchesInText(
+        openDoc.raw,
+        compiled,
+        targets,
+        search.replacement,
+        search.preserveCase,
+      )
+      if (result.matchedCount !== targets.length) return { changed: false, replacements: 0, reason: 'stale' }
+    } else {
+      result = searchRuntimeModule.replaceAllInText(openDoc.raw, compiled, search.replacement, search.preserveCase)
+    }
+    const count = result.count ?? 0
+    if (count === 0 || (mode === 'single' && result.changed !== true)) return { changed: false, replacements: 0 }
+    if (editorManager.setText(openDoc.id, result.text) !== true) return { changed: false, replacements: 0 }
+    return { changed: true, replacements: count, text: result.text }
+  }
+
+  function updateSearchFileFromText(fileId, text, notice = null) {
+    if (searchRuntimeModule === null) return false
+    const search = store.getState().search
+    let compiled
+    try {
+      compiled = searchRuntimeModule.compileSearchPattern({
+        query: search.query,
+        caseSensitive: search.caseSensitive,
+        wholeWord: search.wholeWord,
+        regex: search.regex,
+      })
+    } catch {
+      return false
+    }
+    if (compiled === null) return false
+    let oldCount = 0
+    for (const group of search.groups) {
+      for (const file of group.files) {
+        if (file.id === fileId) {
+          oldCount = file.count
+          break
+        }
+      }
+    }
+    const allowed = Math.max(0, SEARCH_RESULT_LIMIT - Math.max(0, search.totalMatches - oldCount))
+    let overflow = false
+    let found = false
+    const groups = search.groups.map(group => ({
+      ...group,
+      files: group.files.map(file => {
+        if (file.id !== fileId) return file
+        found = true
+        const matches = []
+        const lines = String(text).split(/\r\n|\n|\r/u)
+        matchLines: for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
+          const line = lines[lineIndex]
+          for (const match of searchRuntimeModule.findMatchesInLine(line, compiled)) {
+            if (match.end <= match.start) continue
+            const matchId = `${fileId}\u0000${lineIndex + 1}\u0000${match.start}\u0000${match.end}`
+            if (ignoredSearchMatchIds.has(matchId)) continue
+            if (matches.length >= allowed) {
+              overflow = true
+              break matchLines
+            }
+            const snippet = searchRuntimeModule.makeMatchSnippet(line, match.start, match.end)
+            matches.push({
+              id: matchId,
+              workspaceId: file.workspaceId,
+              workspaceTitle: file.workspaceTitle,
+              relativePath: file.relativePath,
+              fileName: file.fileName,
+              lineNumber: lineIndex + 1,
+              column: match.start + 1,
+              start: match.start,
+              end: match.end,
+              lineText: snippet.lineText,
+              clipStart: snippet.clipStart,
+              lineLength: snippet.lineLength,
+              matchText: snippet.matchText,
+              matchTextTruncated: snippet.matchTextTruncated,
+            })
+          }
+        }
+        return { ...file, matches, count: matches.length }
+      }).filter(file => file.id !== fileId || file.count > 0),
+    }))
+    if (!found) return false
+    const totals = recomputeSearchGroups(groups)
+    store.setState(prev => ({
+      search: {
+        ...prev.search,
+        ...totals,
+        status: 'done',
+        truncated: prev.search.truncated === true || overflow,
+        notice: notice ?? prev.search.notice,
+      },
+    }))
+    return true
+  }
+
+  function matchPayloadForFile(file) {
+    return file.matches.map(item => ({
+      lineNumber: item.lineNumber,
+      start: item.start,
+      end: item.end,
+      ...(item.matchTextTruncated === true ? {} : { matchText: item.matchText }),
+    }))
+  }
+
+  async function replaceSearchMatch(match) {
+    if (disposed || match === null || typeof match !== 'object') return false
+    const initial = store.getState().search
+    if (initial.replacing || initial.query.length === 0) return false
+    if (initial.truncated) {
+      store.setState(prev => ({ search: { ...prev.search, notice: t('searchTruncatedNoReplace') } }))
+      return false
+    }
+    if (initial.status === 'searching') return false
+    const epoch = searchEpoch
+    store.setState(prev => ({ search: { ...prev.search, replacing: true, notice: null, error: null } }))
+    try {
+      await ensureSearchRuntime()
+      const search = store.getState().search
+      const open = openDocumentForReplacement(match.workspaceId, match.relativePath)
+      if (open?.blocked === true) {
+        store.setState(prev => ({ search: { ...prev.search, notice: t('searchReplaceBusy') } }))
+        return false
+      }
+      let outcome
+      if (open !== null) {
+        outcome = applyOpenReplacement(open, 'single', match)
+      } else {
+        const data = await request('replaceSearch', {
+          mode: 'single',
+          ...searchRequestOptions(search),
+          replacement: search.replacement,
+          preserveCase: search.preserveCase,
+          workspaceId: match.workspaceId,
+          relativePath: match.relativePath,
+          lineNumber: match.lineNumber,
+          start: match.start,
+          end: match.end,
+          matchText: match.matchTextTruncated === true ? undefined : match.matchText,
+        })
+        const result = Array.isArray(data?.results) ? data.results[0] : null
+        outcome = {
+          changed: result?.changed === true,
+          replacements: result?.replacements ?? 0,
+          reason: typeof result?.reason === 'string' ? result.reason : null,
+        }
+      }
+      if (outcome.changed) {
+        const notice = t('searchReplaceDone', { files: 1, matches: outcome.replacements })
+        if (epoch !== searchEpoch) return true
+        const fileId = open?.id ?? nodeKey(match.workspaceId, match.relativePath)
+        let text = typeof outcome.text === 'string' ? outcome.text : null
+        if (text === null) {
+          try {
+            const read = await request('readFile', { workspaceId: match.workspaceId, path: match.relativePath })
+            if (read?.kind === 'text' && typeof read.text === 'string') text = read.text
+          } catch {
+            // 读取失败时退化为移除当前匹配。
+          }
+        }
+        if (text === null || !updateSearchFileFromText(fileId, text, notice)) {
+          removeSearchMatchById(match.id, null, notice)
+        }
+        return true
+      }
+      const reason = outcome.reason
+      if (epoch !== searchEpoch) return false
+      store.setState(prev => ({
+        search: {
+          ...prev.search,
+          notice: reason !== null && reason !== 'stale' && reason !== 'no-match'
+            ? t('searchReplaceRejected', { reason })
+            : t('searchReplaceStale'),
+        },
+      }))
+      return false
+    } catch (error) {
+      if (epoch !== searchEpoch) return false
+      store.setState(prev => ({
+        search: { ...prev.search, error: t('searchReplaceFailed', { message: errorText(error) }) },
+      }))
+      return false
+    } finally {
+      store.setState(prev => ({ search: { ...prev.search, replacing: false } }))
+    }
+  }
+
+  async function replaceSearchFile(file) {
+    if (disposed || file === null || typeof file !== 'object') return false
+    const initial = store.getState().search
+    if (initial.replacing || initial.query.length === 0) return false
+    if (initial.status === 'searching') return false
+    if (initial.truncated) {
+      store.setState(prev => ({ search: { ...prev.search, notice: t('searchTruncatedNoReplace') } }))
+      return false
+    }
+    const epoch = searchEpoch
+    store.setState(prev => ({ search: { ...prev.search, replacing: true, notice: null, error: null } }))
+    try {
+      await ensureSearchRuntime()
+      const search = store.getState().search
+      const open = openDocumentForReplacement(file.workspaceId, file.relativePath)
+      if (open?.blocked === true) {
+        store.setState(prev => ({ search: { ...prev.search, notice: t('searchReplaceBusy') } }))
+        return false
+      }
+      const hasIgnored = ignoredSearchFileIds.has(file.id)
+      let outcome
+      if (open !== null) {
+        outcome = hasIgnored
+          ? applyOpenReplacement(open, 'matches', file.matches)
+          : applyOpenReplacement(open, 'all')
+      } else {
+        const requestBody = hasIgnored
+          ? {
+            mode: 'matches',
+            ...searchRequestOptions(search),
+            replacement: search.replacement,
+            preserveCase: search.preserveCase,
+            files: [{
+              workspaceId: file.workspaceId,
+              relativePath: file.relativePath,
+              matches: matchPayloadForFile(file),
+            }],
+          }
+          : {
+            mode: 'files',
+            ...searchRequestOptions(search),
+            replacement: search.replacement,
+            preserveCase: search.preserveCase,
+            files: [{ workspaceId: file.workspaceId, relativePath: file.relativePath, expectedMatches: file.count }],
+          }
+        const data = await request('replaceSearch', requestBody)
+        const result = Array.isArray(data?.results) ? data.results[0] : null
+        outcome = {
+          changed: (data?.filesChanged ?? 0) > 0,
+          replacements: data?.replacements ?? 0,
+          reason: typeof result?.reason === 'string' ? result.reason : null,
+        }
+      }
+      if (outcome.changed && outcome.replacements > 0) {
+        if (epoch !== searchEpoch) return true
+        removeSearchFileById(file.id, t('searchReplaceDone', { files: 1, matches: outcome.replacements }))
+        return true
+      }
+      const reason = outcome.reason
+      if (epoch !== searchEpoch) return false
+      store.setState(prev => ({
+        search: {
+          ...prev.search,
+          notice: reason !== null && reason !== 'stale' && reason !== 'no-match'
+            ? t('searchReplaceRejected', { reason })
+            : t('searchReplaceStale'),
+        },
+      }))
+      return false
+    } catch (error) {
+      if (epoch !== searchEpoch) return false
+      store.setState(prev => ({
+        search: { ...prev.search, error: t('searchReplaceFailed', { message: errorText(error) }) },
+      }))
+      return false
+    } finally {
+      store.setState(prev => ({ search: { ...prev.search, replacing: false } }))
+    }
+  }
+
+  async function requestReplaceAll() {
+    const search = store.getState().search
+    if (disposed || search.replacing || search.query.length === 0 || search.status === 'searching') return
+    if (search.truncated) {
+      store.setState(prev => ({ search: { ...prev.search, notice: t('searchTruncatedNoReplace') } }))
+      return
+    }
+    try {
+      const epoch = searchEpoch
+      const runtime = await ensureSearchRuntime()
+      if (epoch !== searchEpoch || disposed) return
+      const compiled = runtime.compileSearchPattern({
+        query: search.query,
+        caseSensitive: search.caseSensitive,
+        wholeWord: search.wholeWord,
+        regex: search.regex,
+      })
+      if (compiled === null) return
+      let files = 0
+      let matches = 0
+      for (const group of search.groups) {
+        for (const file of group.files) {
+          const open = openDocumentForReplacement(file.workspaceId, file.relativePath)
+          if (open?.blocked === true) {
+            store.setState(prev => ({ search: { ...prev.search, notice: t('searchReplaceBusy') } }))
+            return
+          }
+          const count = ignoredSearchFileIds.has(file.id)
+            ? file.matches.length
+            : (open !== null ? runtime.countMatchesInText(open.raw, compiled) : file.count)
+          if (count > 0) {
+            files += 1
+            matches += count
+          }
+        }
+      }
+      if (files === 0 || matches === 0) {
+        store.setState(prev => ({ search: { ...prev.search, notice: t('searchNoReplaceTargets') } }))
+        return
+      }
+      store.setState(prev => ({
+        search: { ...prev.search, confirmReplaceAll: { files, matches }, notice: null, error: null },
+      }))
+    } catch (error) {
+      store.setState(prev => ({
+        search: { ...prev.search, error: t('searchReplaceFailed', { message: errorText(error) }) },
+      }))
+    }
+  }
+
+  function cancelReplaceAll() {
+    store.setState(prev => ({ search: { ...prev.search, confirmReplaceAll: null } }))
+  }
+
+  async function confirmReplaceAll() {
+    const initial = store.getState().search
+    if (disposed || initial.confirmReplaceAll === null || initial.replacing) return
+    const epoch = searchEpoch
+    store.setState(prev => ({ search: { ...prev.search, replacing: true, error: null, notice: null } }))
+    try {
+      const runtime = await ensureSearchRuntime()
+      const search = store.getState().search
+      const compiled = runtime.compileSearchPattern({
+        query: search.query,
+        caseSensitive: search.caseSensitive,
+        wholeWord: search.wholeWord,
+        regex: search.regex,
+      })
+      if (compiled === null) return
+      if (epoch !== searchEpoch || disposed) return
+      const localTargets = []
+      const closedFiles = []
+      for (const group of search.groups) {
+        for (const file of group.files) {
+          const open = openDocumentForReplacement(file.workspaceId, file.relativePath)
+          if (open?.blocked === true) {
+            store.setState(prev => ({ search: { ...prev.search, notice: t('searchReplaceBusy') } }))
+            return
+          }
+          const hasIgnored = ignoredSearchFileIds.has(file.id)
+          if (open !== null) {
+            if (hasIgnored) {
+              if (file.matches.length > 0) localTargets.push({ file, open, exact: true })
+            } else if (runtime.countMatchesInText(open.raw, compiled) > 0) {
+              localTargets.push({ file, open, exact: false })
+            }
+          } else if (file.count > 0) {
+            if (hasIgnored) {
+              closedFiles.push({
+                workspaceId: file.workspaceId,
+                relativePath: file.relativePath,
+                matches: matchPayloadForFile(file),
+              })
+            } else {
+              closedFiles.push({
+                workspaceId: file.workspaceId,
+                relativePath: file.relativePath,
+                expectedMatches: file.count,
+              })
+            }
+          }
+        }
+      }
+      // 先写宿主磁盘文件，避免宿主请求整体异常时已打开标签已经被原地改脏。
+      const succeededFileIds = new Set()
+      let hostChanged = 0
+      let hostMatches = 0
+      if (closedFiles.length > 0) {
+        const data = await request('replaceSearch', {
+          mode: 'files',
+          ...searchRequestOptions(search),
+          replacement: search.replacement,
+          preserveCase: search.preserveCase,
+          files: closedFiles,
+        })
+        hostChanged = Number(data?.filesChanged) || 0
+        hostMatches = Number(data?.replacements) || 0
+        if (Array.isArray(data?.results)) {
+          for (const result of data.results) {
+            if (result?.changed === true && typeof result.workspaceId === 'string' && typeof result.relativePath === 'string') {
+              succeededFileIds.add(nodeKey(result.workspaceId, result.relativePath))
+            }
+          }
+        } else if (hostChanged === closedFiles.length) {
+          for (const file of closedFiles) succeededFileIds.add(nodeKey(file.workspaceId, file.relativePath))
+        }
+      }
+      let localChanged = 0
+      let localMatches = 0
+      for (const target of localTargets) {
+        const outcome = target.exact
+          ? applyOpenReplacement(target.open, 'matches', target.file.matches)
+          : applyOpenReplacement(target.open, 'all')
+        if (outcome.changed) {
+          localChanged += 1
+          localMatches += outcome.replacements
+          succeededFileIds.add(target.file.id)
+        }
+      }
+      const filesChanged = localChanged + hostChanged
+      const replacements = localMatches + hostMatches
+      const plannedFiles = localTargets.length + closedFiles.length
+      const failed = Math.max(0, plannedFiles - filesChanged)
+      if (epoch !== searchEpoch) return
+      if (replacements > 0) {
+        const notice = failed > 0
+          ? t('searchReplacePartial', { files: filesChanged, matches: replacements, failed })
+          : t('searchReplaceDone', { files: filesChanged, matches: replacements })
+        removeSearchFilesByIds(succeededFileIds, notice)
+      } else {
+        store.setState(prev => ({ search: { ...prev.search, notice: t('searchReplaceStale') } }))
+      }
+    } catch (error) {
+      if (epoch !== searchEpoch) return
+      store.setState(prev => ({
+        search: { ...prev.search, error: t('searchReplaceFailed', { message: errorText(error) }) },
+      }))
+    } finally {
+      store.setState(prev => ({ search: { ...prev.search, replacing: false, confirmReplaceAll: null } }))
+    }
+  }
+
+  function ignoreSearchMatch(matchId) {
+    let targetFileId = null
+    for (const group of store.getState().search.groups) {
+      for (const file of group.files) {
+        if (file.matches.some(item => item.id === matchId)) {
+          targetFileId = file.id
+          break
+        }
+      }
+      if (targetFileId !== null) break
+    }
+    ignoredSearchMatchIds.add(matchId)
+    removeSearchMatchById(matchId, targetFileId)
+  }
+
+  // ------------------------------------------------------------ 文件树操作与右键菜单
+
+  function openTreeContextMenu(node, position) {
+    if (disposed || node === null || typeof node !== 'object') return
+    const kind = node.kind === 'workspace' ? 'workspace' : (node.kind === 'file' ? 'file' : 'folder')
+    store.setState({
+      contextMenu: {
+        workspaceId: node.workspaceId,
+        relativePath: node.path ?? '',
+        kind,
+        name: node.name ?? '',
+        x: Number(position?.x) || 0,
+        y: Number(position?.y) || 0,
+      },
+    })
+  }
+
+  function closeTreeContextMenu() {
+    if (store.getState().contextMenu !== null) store.setState({ contextMenu: null })
+  }
+
+  function requestTreeFocus(workspaceId, relativePath) {
+    if (disposed || typeof workspaceId !== 'string') return
+    store.setState(prev => ({
+      treeFocusRequest: {
+        workspaceId,
+        relativePath: String(relativePath ?? ''),
+        tick: (prev.treeFocusRequest?.tick ?? 0) + 1,
+      },
+    }))
+  }
+
+  async function ensureDirectoryLoaded(workspaceId, relativePath) {
+    const key = nodeKey(workspaceId, relativePath)
+    const current = store.getState().nodes[key]
+    if (current === undefined || current.kind === 'file') return false
+    if (current.children === null) {
+      await loadChildren(workspaceId, relativePath, { epoch: treeEpoch, signal: treeAbort?.signal })
+    }
+    const after = store.getState().nodes[key]
+    if (after === undefined || after.kind === 'file') return false
+    if (!after.expanded) setNode(key, { expanded: true })
+    return after.error === null
+  }
+
+  async function beginCreateInline(kind, node) {
+    if (disposed || node === null || typeof node !== 'object' || node.kind === 'file') return
+    if (store.getState().inlineEdit?.busy === true) return
+    closeTreeContextMenu()
+    const loaded = await ensureDirectoryLoaded(node.workspaceId, node.path ?? '')
+    if (disposed) return
+    if (!loaded) {
+      flashFileNotice(t('folderLoadFailed'), 'error')
+      return
+    }
+    store.setState(prev => ({
+      inlineEdit: {
+        mode: kind === 'folder' ? 'newFolder' : 'newFile',
+        workspaceId: node.workspaceId,
+        parentPath: node.path ?? '',
+        targetPath: null,
+        originalName: null,
+        value: '',
+        error: null,
+        busy: false,
+        focusTick: (prev.inlineEdit?.focusTick ?? 0) + 1,
+      },
+    }))
+  }
+
+  function beginRenameInline(node) {
+    if (disposed || node === null || typeof node !== 'object') return
+    if (node.kind !== 'file' && node.kind !== 'directory' && node.kind !== 'folder') return
+    if (store.getState().inlineEdit?.busy === true) return
+    store.setState(prev => ({
+      contextMenu: null,
+      inlineEdit: {
+        mode: 'rename',
+        workspaceId: node.workspaceId,
+        parentPath: parentPathOf(node.path),
+        targetPath: node.path,
+        originalName: node.name,
+        value: node.name,
+        error: null,
+        busy: false,
+        focusTick: (prev.inlineEdit?.focusTick ?? 0) + 1,
+      },
+    }))
+  }
+
+  function setInlineEditValue(value) {
+    store.setState(prev => {
+      if (prev.inlineEdit === null || prev.inlineEdit.busy) return {}
+      return { inlineEdit: { ...prev.inlineEdit, value: String(value ?? ''), error: null } }
+    })
+  }
+
+  function cancelInlineEdit() {
+    store.setState(prev => {
+      if (prev.inlineEdit === null || prev.inlineEdit.busy) return {}
+      const inline = prev.inlineEdit
+      const relativePath = inline.mode === 'rename' ? inline.targetPath : inline.parentPath
+      return {
+        inlineEdit: null,
+        treeFocusRequest: {
+          workspaceId: inline.workspaceId,
+          relativePath: String(relativePath ?? ''),
+          tick: (prev.treeFocusRequest?.tick ?? 0) + 1,
+        },
+      }
+    })
+  }
+
+  function inlineConflict(inline, value) {
+    const state = store.getState()
+    const targetPath = joinRelativePath(inline.parentPath, value)
+    if (inline.mode === 'rename') {
+      if (targetPath === inline.targetPath) return false
+      return state.nodes[nodeKey(inline.workspaceId, targetPath)] !== undefined
+    }
+    if (state.nodes[nodeKey(inline.workspaceId, targetPath)] !== undefined) return true
+    const parent = state.nodes[nodeKey(inline.workspaceId, inline.parentPath)]
+    if (parent?.children === null || parent?.children === undefined) return false
+    if (!value.includes('/')) {
+      const lower = value.toLowerCase()
+      return parent.children.some(key => String(state.nodes[key]?.name ?? '').toLowerCase() === lower)
+    }
+    return false
+  }
+
+  function inlineErrorMessage(error) {
+    if (error?.code === 'already-exists') return t('fileNameConflict')
+    if (error?.code === 'invalid-name') return t('fileNameInvalid')
+    return t('fileOpError', { message: errorText(error) })
+  }
+
+  async function refreshDirectoryLocal(workspaceId, relativePath) {
+    const epoch = treeEpoch
+    let data
+    try {
+      data = await request('listDirectory', { workspaceId, path: relativePath })
+    } catch {
+      return false
+    }
+    if (disposed || epoch !== treeEpoch) return false
+    const entries = Array.isArray(data?.entries) ? data.entries : []
+    let applied = false
+    store.setState(prev => {
+      const parentKey = nodeKey(workspaceId, relativePath)
+      const parent = prev.nodes[parentKey]
+      if (parent === undefined || parent.kind === 'file') return {}
+      const nodes = { ...prev.nodes }
+      const childKeys = []
+      for (const entry of entries) {
+        if (entry === null || typeof entry !== 'object') continue
+        if (typeof entry.name !== 'string' || typeof entry.path !== 'string') continue
+        if (entry.kind !== 'directory' && entry.kind !== 'file') continue
+        const childKey = nodeKey(workspaceId, entry.path)
+        const old = nodes[childKey]
+        nodes[childKey] = {
+          key: childKey,
+          workspaceId,
+          name: entry.name,
+          path: entry.path,
+          kind: entry.kind,
+          depth: parent.depth + 1,
+          ignored: entry.kind === 'directory' && entry.ignored === true,
+          children: old?.children ?? null,
+          expanded: old?.expanded ?? false,
+          loading: old?.loading ?? false,
+          error: old?.error ?? null,
+        }
+        childKeys.push(childKey)
+      }
+      nodes[parentKey] = { ...parent, children: childKeys, loading: false, error: null }
+      applied = true
+      return { nodes: pruneReachableNodes(nodes, prev.workspaces) }
+    })
+    return applied
+  }
+
+  function updateRecentAfterRename(workspaceId, oldPath, newPath, isFolder) {
+    const state = store.getState()
+    let changed = false
+    const mapped = state.recentFiles.map(item => {
+      if (item.workspaceId !== workspaceId) return item
+      if (item.relativePath !== oldPath && !(isFolder && item.relativePath.startsWith(`${oldPath}/`))) return item
+      const suffix = item.relativePath.slice(oldPath.length)
+      const nextPath = `${newPath}${suffix}`
+      changed = true
+      return { ...item, relativePath: nextPath, fileName: baseNameOf(nextPath) }
+    })
+    if (!changed) return
+    const deduped = mapped.filter((item, index) => mapped.findIndex(other => other.workspaceId === item.workspaceId && other.relativePath === item.relativePath) === index)
+    store.setState({ recentFiles: deduped })
+    writeRecentFiles(deduped)
+  }
+
+  function removeRecentUnder(workspaceId, relativePath, isFolder) {
+    const state = store.getState()
+    const next = state.recentFiles.filter(item => {
+      if (item.workspaceId !== workspaceId) return true
+      if (item.relativePath === relativePath) return false
+      return !(isFolder && item.relativePath.startsWith(`${relativePath}/`))
+    })
+    if (next.length === state.recentFiles.length) return
+    store.setState({ recentFiles: next })
+    writeRecentFiles(next)
+  }
+
+  function renameSearchPaths(workspaceId, oldPath, newPath, isFolder) {
+    store.setState(prev => {
+      let changed = false
+      const groups = prev.search.groups.map(group => ({
+        ...group,
+        files: group.files.map(file => {
+          if (file.workspaceId !== workspaceId) return file
+          if (file.relativePath !== oldPath && !(isFolder && file.relativePath.startsWith(`${oldPath}/`))) return file
+          changed = true
+          const suffix = file.relativePath.slice(oldPath.length)
+          const nextPath = `${newPath}${suffix}`
+          const nextFileName = baseNameOf(nextPath)
+          const nextId = nodeKey(workspaceId, nextPath)
+          if (ignoredSearchFileIds.delete(file.id)) ignoredSearchFileIds.add(nextId)
+          return {
+            ...file,
+            id: nextId,
+            relativePath: nextPath,
+            fileName: nextFileName,
+            matches: file.matches.map(match => ({
+              ...match,
+              id: `${nextId}\u0000${match.lineNumber}\u0000${match.start}\u0000${match.end}`,
+              relativePath: nextPath,
+              fileName: nextFileName,
+            })),
+          }
+        }),
+      }))
+      let scopePathPrefix = prev.search.scopePathPrefix
+      if (isFolder && prev.search.scopeWorkspaceId === workspaceId && scopePathPrefix !== '') {
+        const oldPrefix = `${oldPath}/`
+        if (scopePathPrefix === oldPrefix || scopePathPrefix.startsWith(oldPrefix)) {
+          scopePathPrefix = `${newPath}${scopePathPrefix.slice(oldPath.length)}`
+          changed = true
+        }
+      }
+      if (!changed) return {}
+      const totals = recomputeSearchGroups(groups)
+      return { search: { ...prev.search, ...totals, groups, scopePathPrefix } }
+    })
+  }
+
+  function removeSearchPaths(workspaceId, relativePath, isFolder) {
+    store.setState(prev => {
+      let changed = false
+      const groups = prev.search.groups.map(group => ({
+        ...group,
+        files: group.files.filter(file => {
+          if (file.workspaceId !== workspaceId) return true
+          const hit = file.relativePath === relativePath || (isFolder && file.relativePath.startsWith(`${relativePath}/`))
+          if (hit) {
+            ignoredSearchFileIds.delete(file.id)
+            changed = true
+          }
+          return !hit
+        }),
+      }))
+      let scopeWorkspaceId = prev.search.scopeWorkspaceId
+      let scopePathPrefix = prev.search.scopePathPrefix
+      if (isFolder && scopeWorkspaceId === workspaceId && scopePathPrefix !== '') {
+        const prefix = `${relativePath}/`
+        if (scopePathPrefix === prefix || scopePathPrefix.startsWith(prefix)) {
+          scopeWorkspaceId = null
+          scopePathPrefix = ''
+          changed = true
+        }
+      }
+      if (!changed) return {}
+      const totals = recomputeSearchGroups(groups)
+      return {
+        search: {
+          ...prev.search,
+          ...totals,
+          groups,
+          scopeWorkspaceId,
+          scopePathPrefix,
+          status: totals.totalMatches > 0 ? prev.search.status : 'done',
+        },
+      }
+    })
+  }
+
+  async function applyRenameResult(data) {
+    const workspaceId = data.workspaceId
+    const oldPath = data.oldPath
+    const newPath = data.newPath
+    const isFolder = data.kind === 'folder'
+    const initial = store.getState()
+    const plans = []
+    for (const tab of initial.tabs) {
+      if (tab.workspaceId !== workspaceId) continue
+      if (tab.path !== oldPath && !(isFolder && tab.path.startsWith(`${oldPath}/`))) continue
+      const suffix = tab.path.slice(oldPath.length)
+      const nextPath = `${newPath}${suffix}`
+      plans.push({
+        oldId: tab.id,
+        newId: nodeKey(workspaceId, nextPath),
+        nextPath,
+        kept: false,
+        reload: false,
+      })
+    }
+    for (const plan of plans) {
+      const file = initial.files[plan.oldId]
+      const ready = file?.status === 'text' && file.editorReady === true && editorManager !== null
+      if (!ready) {
+        plan.reload = true
+        continue
+      }
+      if (typeof editorManager.renameTab !== 'function') {
+        plan.kept = true
+        plan.error = true
+        continue
+      }
+      const info = await editorManager.renameTab(plan.oldId, plan.newId, plan.nextPath)
+      if (disposed) return false
+      if (info === null || info === undefined) {
+        if (file?.dirty === true) {
+          plan.kept = true
+          plan.error = true
+        } else {
+          plan.reload = true
+        }
+      } else {
+        plan.info = info
+      }
+    }
+    const idMap = new Map()
+    for (const plan of plans) idMap.set(plan.oldId, plan.kept ? plan.oldId : plan.newId)
+    const latest = store.getState()
+    for (const plan of plans) {
+      if (plan.reload) {
+        const abort = fileAborts.get(plan.oldId)
+        if (abort !== undefined) {
+          abort.abort()
+          fileAborts.delete(plan.oldId)
+        }
+        fileSequences.delete(plan.oldId)
+        editorOwners.delete(plan.oldId)
+      }
+    }
+    for (const [oldId, newId] of idMap) {
+      if (oldId === newId) continue
+      if (editorOwners.has(oldId)) {
+        editorOwners.set(newId, editorOwners.get(oldId))
+        editorOwners.delete(oldId)
+      }
+      if (pendingRevealLines.has(oldId)) {
+        pendingRevealLines.set(newId, pendingRevealLines.get(oldId))
+        pendingRevealLines.delete(oldId)
+      }
+      if (pendingSearchMatches.has(oldId)) {
+        pendingSearchMatches.set(newId, pendingSearchMatches.get(oldId))
+        pendingSearchMatches.delete(oldId)
+      }
+      if (pendingEditorFocus.has(oldId)) {
+        pendingEditorFocus.delete(oldId)
+        pendingEditorFocus.add(newId)
+      }
+      const abort = fileAborts.get(oldId)
+      if (abort !== undefined) {
+        abort.abort()
+        fileAborts.delete(oldId)
+      }
+      fileSequences.delete(oldId)
+    }
+    const tabs = latest.tabs.map(tab => {
+      const plan = plans.find(item => item.oldId === tab.id)
+      if (plan === undefined) return { ...tab, id: idMap.get(tab.id) ?? tab.id }
+      return { ...tab, id: idMap.get(tab.id) ?? tab.id, path: plan.nextPath, name: baseNameOf(plan.nextPath) }
+    })
+    const files = {}
+    for (const [id, file] of Object.entries(latest.files)) {
+      const plan = plans.find(item => item.oldId === id)
+      if (plan === undefined) {
+        files[idMap.get(id) ?? id] = file
+        continue
+      }
+      if (plan.reload) continue
+      if (plan.error === true) {
+        files[id] = file
+        continue
+      }
+      files[idMap.get(id) ?? id] = {
+        ...file,
+        languageError: plan.info?.languageError ?? null,
+      }
+    }
+    const activeTabId = latest.activeTabId === null || latest.activeTabId === undefined
+      ? latest.activeTabId
+      : (idMap.get(latest.activeTabId) ?? latest.activeTabId)
+    const nodes = remapNodesForRename(latest.nodes, workspaceId, oldPath, newPath)
+    store.setState({ tabs, files, activeTabId, nodes, inlineEdit: null, contextMenu: null })
+    requestTreeFocus(workspaceId, newPath)
+    updateRecentAfterRename(workspaceId, oldPath, newPath, isFolder)
+    renameSearchPaths(workspaceId, oldPath, newPath, isFolder)
+    for (const plan of plans) {
+      if (plan.reload) void loadFile(plan.newId, workspaceId, plan.nextPath).catch(() => {})
+      if (plan.error === true) flashFileNotice(t('fileOpRenameTabSyncFailed'), 'error')
+    }
+    if (data.indexWarning) flashFileNotice(t('fileOpIndexWarning', { message: data.indexWarning }), 'error')
+    return await refreshDirectoryLocal(workspaceId, parentPathOf(oldPath))
+  }
+
+  async function confirmInlineEdit() {
+    const inline = store.getState().inlineEdit
+    if (disposed || inline === null || inline.busy) return false
+    const checked = validateInlineName(inline.mode, inline.value)
+    if (checked.errorKey !== null) {
+      store.setState(prev => (prev.inlineEdit === null
+        ? {}
+        : { inlineEdit: { ...prev.inlineEdit, error: t(checked.errorKey), focusTick: (prev.inlineEdit.focusTick ?? 0) + 1 } }))
+      return false
+    }
+    if (inline.mode === 'rename' && checked.value === inline.originalName) {
+      cancelInlineEdit()
+      return true
+    }
+    if (inlineConflict(inline, checked.value)) {
+      store.setState(prev => (prev.inlineEdit === null
+        ? {}
+        : { inlineEdit: { ...prev.inlineEdit, error: t('fileNameConflict'), focusTick: (prev.inlineEdit.focusTick ?? 0) + 1 } }))
+      return false
+    }
+    if (inline.mode === 'rename') {
+      const state = store.getState()
+      const targetKind = state.nodes[nodeKey(inline.workspaceId, inline.targetPath)]?.kind
+      const isFolder = targetKind !== 'file'
+      const saving = state.tabs.some(tab => tab.workspaceId === inline.workspaceId
+        && (tab.path === inline.targetPath || (isFolder && tab.path.startsWith(`${inline.targetPath}/`)))
+        && state.files[tab.id]?.saving === true)
+      if (saving) {
+        store.setState(prev => (prev.inlineEdit === null
+          ? {}
+          : { inlineEdit: { ...prev.inlineEdit, error: t('fileNameSaving'), focusTick: (prev.inlineEdit.focusTick ?? 0) + 1 } }))
+        return false
+      }
+    }
+    store.setState(prev => ({ inlineEdit: prev.inlineEdit === null ? null : { ...prev.inlineEdit, busy: true, error: null } }))
+    try {
+      if (inline.mode === 'rename') {
+        const data = await request('renameEntry', {
+          workspaceId: inline.workspaceId,
+          relativePath: inline.targetPath,
+          newName: checked.value,
+        })
+        if (disposed) return false
+        const refreshed = await applyRenameResult(data)
+        if (!refreshed) flashFileNotice(t('fileOpRenameRefreshFailed', { name: data.newPath }), 'error')
+        else if (!data.indexWarning) flashFileNotice(t('fileOpRenamed', { name: data.newPath }), 'success')
+        return true
+      }
+      const kind = inline.mode === 'newFolder' ? 'folder' : 'file'
+      const data = await request('createEntry', {
+        workspaceId: inline.workspaceId,
+        parentPath: inline.parentPath,
+        name: checked.value,
+        kind,
+      })
+      if (disposed) return false
+      store.setState({ inlineEdit: null })
+      const refreshed = await refreshDirectoryLocal(inline.workspaceId, inline.parentPath)
+      if (kind === 'file') {
+        await openFile({ workspaceId: inline.workspaceId, path: data.relativePath, name: data.name, kind: 'file' })
+      } else {
+        const key = nodeKey(inline.workspaceId, data.relativePath)
+        if (store.getState().nodes[key] !== undefined) {
+          setNode(key, { expanded: true, children: [] })
+          requestTreeFocus(inline.workspaceId, data.relativePath)
+        }
+      }
+      if (!refreshed) flashFileNotice(t('fileOpCreateRefreshFailed', { name: data.relativePath }), 'error')
+      else if (data.indexWarning) flashFileNotice(t('fileOpIndexWarning', { message: data.indexWarning }), 'error')
+      else flashFileNotice(t('fileOpCreated', { name: data.relativePath }), 'success')
+      return true
+    } catch (error) {
+      if (disposed) return false
+      const current = store.getState().inlineEdit
+      if (current !== null && current.mode === inline.mode && current.value.trim() === checked.value) {
+        store.setState({ inlineEdit: { ...current, busy: false, error: inlineErrorMessage(error), focusTick: (current.focusTick ?? 0) + 1 } })
+      }
+      return false
+    }
+  }
+
+  function affectedDeleteStats(state, workspaceId, relativePath, isFolder) {
+    const affectedTabIds = state.tabs
+      .filter(tab => tab.workspaceId === workspaceId
+        && (tab.path === relativePath || (isFolder && tab.path.startsWith(`${relativePath}/`))))
+      .map(tab => tab.id)
+    const dirtyCount = affectedTabIds.filter(id => state.files[id]?.dirty === true).length
+    const savingCount = affectedTabIds.filter(id => state.files[id]?.saving === true).length
+    return { affectedTabIds, dirtyCount, savingCount }
+  }
+
+  async function requestDeleteEntry(node) {
+    if (disposed || node === null || typeof node !== 'object' || node.kind === 'workspace') return
+    const relativePath = node.path ?? ''
+    if (relativePath === '') return
+    closeTreeContextMenu()
+    try {
+      const info = await request('prepareDelete', { workspaceId: node.workspaceId, relativePath })
+      if (disposed) return
+      const state = store.getState()
+      const isFolder = info.kind === 'folder'
+      const stats = affectedDeleteStats(state, node.workspaceId, relativePath, isFolder)
+      store.setState({
+        contextMenu: null,
+        pendingDelete: {
+          ...info,
+          workspaceId: node.workspaceId,
+          relativePath,
+          ...stats,
+          busy: false,
+          error: null,
+        },
+      })
+    } catch (error) {
+      if (!disposed) flashFileNotice(t('fileOpError', { message: errorText(error) }), 'error')
+    }
+  }
+
+  function cancelDelete() {
+    store.setState(prev => {
+      if (prev.pendingDelete === null || prev.pendingDelete.busy) return {}
+      const pending = prev.pendingDelete
+      return {
+        pendingDelete: null,
+        treeFocusRequest: {
+          workspaceId: pending.workspaceId,
+          relativePath: pending.relativePath,
+          tick: (prev.treeFocusRequest?.tick ?? 0) + 1,
+        },
+      }
+    })
+  }
+
+  async function confirmDelete() {
+    const pending = store.getState().pendingDelete
+    if (disposed || pending === null || pending.busy) return false
+    const liveStats = affectedDeleteStats(store.getState(), pending.workspaceId, pending.relativePath, pending.kind === 'folder')
+    if (liveStats.savingCount > 0) {
+      store.setState(prev => (prev.pendingDelete === null
+        ? {}
+        : {
+          pendingDelete: {
+            ...prev.pendingDelete,
+            ...liveStats,
+            error: t('deleteSavingTabsWarning', { saving: liveStats.savingCount }),
+          },
+        }))
+      return false
+    }
+    store.setState(prev => (prev.pendingDelete === null ? {} : { pendingDelete: { ...prev.pendingDelete, ...liveStats, busy: true, error: null } }))
+    try {
+      const result = await request('deleteEntry', {
+        workspaceId: pending.workspaceId,
+        relativePath: pending.relativePath,
+        confirmPermanent: pending.trashSupported !== true,
+      })
+      if (disposed) return false
+      const affected = new Set(liveStats.affectedTabIds)
+      if (affected.size > 0) closeTabsNow(affected)
+      removeRecentUnder(pending.workspaceId, pending.relativePath, pending.kind === 'folder')
+      removeSearchPaths(pending.workspaceId, pending.relativePath, pending.kind === 'folder')
+      store.setState(prev => {
+        const parentKey = nodeKey(pending.workspaceId, parentPathOf(pending.relativePath))
+        const targetKey = nodeKey(pending.workspaceId, pending.relativePath)
+        const nodes = { ...prev.nodes }
+        const parent = nodes[parentKey]
+        if (parent?.children !== null && parent?.children !== undefined) {
+          nodes[parentKey] = { ...parent, children: parent.children.filter(key => key !== targetKey) }
+        }
+        return {
+          nodes: pruneReachableNodes(nodes, prev.workspaces),
+          pendingDelete: null,
+          treeFocusRequest: {
+            workspaceId: pending.workspaceId,
+            relativePath: parentPathOf(pending.relativePath),
+            tick: (prev.treeFocusRequest?.tick ?? 0) + 1,
+          },
+        }
+      })
+      await refreshDirectoryLocal(pending.workspaceId, parentPathOf(pending.relativePath))
+      if (result?.indexWarning) {
+        flashFileNotice(t('fileOpIndexWarning', { message: result.indexWarning }), 'error')
+      } else {
+        flashFileNotice(
+          t(result?.via === 'permanent' ? 'fileOpDeletedPermanent' : 'fileOpDeletedTrash', { name: pending.name }),
+          'success',
+        )
+      }
+      return true
+    } catch (error) {
+      if (disposed) return false
+      store.setState(prev => (prev.pendingDelete === null
+        ? {}
+        : { pendingDelete: { ...prev.pendingDelete, busy: false, error: t('fileOpError', { message: errorText(error) }) } }))
+      return false
+    }
+  }
+
+  async function copyNodePath(target, absolute) {
+    if (disposed || target === null || typeof target !== 'object') return false
+    const state = store.getState()
+    const workspaceId = target.workspaceId
+    const relativePath = target.path ?? target.relativePath ?? ''
+    let text = relativePath
+    if (absolute === true) {
+      const workspace = state.workspaces.find(item => item.id === workspaceId)
+      if (workspace === undefined) return false
+      text = absoluteNodePath(workspace.path, relativePath)
+    }
+    let copied = false
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(text)
+        copied = true
+      }
+    } catch {
+      copied = false
+    }
+    if (!copied && typeof document !== 'undefined' && typeof document.createElement === 'function') {
+      try {
+        const area = document.createElement('textarea')
+        area.value = text
+        area.setAttribute('readonly', '')
+        area.style.position = 'fixed'
+        area.style.opacity = '0'
+        document.body.appendChild(area)
+        area.select()
+        copied = document.execCommand('copy') === true
+        area.remove()
+      } catch {
+        copied = false
+      }
+    }
+    flashFileNotice(copied ? t('fileOpCopied') : t('fileOpCopyFailed'), copied ? 'success' : 'error')
+    return copied
+  }
+
+  async function revealTreeNode(target) {
+    if (disposed || target === null || typeof target !== 'object') return false
+    closeTreeContextMenu()
+    try {
+      await request('revealPath', {
+        workspaceId: target.workspaceId,
+        relativePath: target.path ?? target.relativePath ?? '',
+      })
+      return true
+    } catch (error) {
+      if (!disposed) flashFileNotice(t('fileOpError', { message: errorText(error) }), 'error')
+      return false
+    }
+  }
+
+  // ------------------------------------------------------------ 外部编辑器（白名单枚举）
+
+  function openEditorSettings(initialError = null) {
+    if (disposed) return
+    store.setState(prev => ({
+      editorSettings: {
+        ...prev.editorSettings,
+        open: true,
+        loading: true,
+        error: initialError,
+      },
+    }))
+    void (async () => {
+      try {
+        const info = await request('externalEditorInfo', {})
+        if (disposed) return
+        store.setState(prev => ({
+          editorSettings: {
+            ...prev.editorSettings,
+            loading: false,
+            desktopService: info?.desktopService === true,
+            detected: Array.isArray(info?.detected) ? info.detected : [],
+            config: info?.config !== null && typeof info?.config === 'object'
+              ? {
+                configured: info.config.configured === true,
+                valid: info.config.valid !== false,
+                error: typeof info.config.error === 'string' ? info.config.error : null,
+                label: typeof info.config.label === 'string' ? info.config.label : null,
+              }
+              : { configured: false, valid: true, error: null, label: null },
+          },
+        }))
+      } catch (error) {
+        if (disposed) return
+        store.setState(prev => ({
+          editorSettings: { ...prev.editorSettings, loading: false, error: errorText(error) },
+        }))
+      }
+    })()
+  }
+
+  function closeEditorSettings() {
+    store.setState(prev => (prev.editorSettings.open === false
+      ? {}
+      : { editorSettings: { ...prev.editorSettings, open: false, error: null } }))
+  }
+
+  function setEditorPreference(value) {
+    const preference = typeof value === 'string' ? value.trim() : ''
+    if (!EDITOR_PREFERENCES.has(preference)) return false
+    storageSet(PREF_EXTERNAL_EDITOR, preference)
+    store.setState(prev => ({
+      editorSettings: { ...prev.editorSettings, preference, error: null },
+    }))
+    flashFileNotice(t('editorSettingsSaved'), 'success')
+    return true
+  }
+
+  async function openExternalEditor(target) {
+    if (disposed || target === null || typeof target !== 'object') return false
+    closeTreeContextMenu()
+    try {
+      await request('openExternal', {
+        workspaceId: target.workspaceId,
+        relativePath: target.path ?? target.relativePath ?? '',
+        preference: store.getState().editorSettings.preference,
+      })
+      return true
+    } catch (error) {
+      if (disposed) return false
+      if (error?.code === 'editor-not-found' || error?.code === 'editor-invalid') {
+        openEditorSettings(errorText(error))
+      } else {
+        flashFileNotice(t('fileOpError', { message: errorText(error) }), 'error')
+      }
+      return false
+    }
+  }
+
+  async function searchInFolder(target) {
+    if (disposed || target === null || typeof target !== 'object') return
+    if (store.getState().search.replacing) return
+    if (typeof target.workspaceId !== 'string' || target.workspaceId.length === 0) return
+    closeTreeContextMenu()
+    const relativePath = target.kind === 'workspace'
+      ? ''
+      : String(target.path ?? target.relativePath ?? '').replace(/\\/gu, '/').replace(/^\/+|\/+$/gu, '')
+    const scopePathPrefix = relativePath === '' ? '' : `${relativePath}/`
+    store.setState(prev => ({
+      search: {
+        ...prev.search,
+        include: '',
+        scopeWorkspaceId: target.workspaceId,
+        scopePathPrefix,
+      },
+    }))
+    scheduleSearch()
+    openSearchPanel({ replace: false })
+  }
+
+  function clearSearchScope() {
+    const current = store.getState().search
+    if (current.replacing || (current.scopeWorkspaceId === null && current.scopePathPrefix === '')) return
+    store.setState(prev => ({
+      search: {
+        ...prev.search,
+        scopeWorkspaceId: null,
+        scopePathPrefix: '',
+      },
+    }))
+    scheduleSearch()
+  }
+
+  async function refreshWorkspaceTree(target) {
+    if (disposed || target === null || typeof target !== 'object') return
+    closeTreeContextMenu()
+    const ok = await refreshDirectoryLocal(target.workspaceId, '')
+    if (!ok) flashFileNotice(t('folderLoadFailed'), 'error')
+  }
+
+  function collapseWorkspaceTree(target) {
+    if (disposed || target === null || typeof target !== 'object') return
+    closeTreeContextMenu()
+    store.setState(prev => {
+      let changed = false
+      const nodes = { ...prev.nodes }
+      for (const [key, node] of Object.entries(nodes)) {
+        if (node.workspaceId !== target.workspaceId) continue
+        if (node.kind === 'directory' && node.expanded) {
+          nodes[key] = { ...node, expanded: false }
+          changed = true
+        }
+      }
+      return changed ? { nodes } : {}
+    })
+  }
+
+  // ------------------------------------------------------------ 文件树与生命周期
+
+  function beginTreeGeneration() {
+    treeEpoch += 1
+    if (treeAbort !== null) treeAbort.abort()
+    treeAbort = new AbortController()
+    return { epoch: treeEpoch, signal: treeAbort.signal }
+  }
+
+  function setNode(key, patch) {
+    store.setState(prev => {
+      const node = prev.nodes[key]
+      if (node === undefined) return {}
+      return { nodes: { ...prev.nodes, [key]: { ...node, ...patch } } }
+    })
+  }
+
+  async function loadChildren(workspaceId, relativePath, generation) {
+    const key = nodeKey(workspaceId, relativePath)
+    const current = store.getState().nodes[key]
+    if (current === undefined || current.kind === 'file') return
+    if (current.loading || current.children !== null) return
+    store.setState(prev => {
+      const node = prev.nodes[key]
+      if (node === undefined || node.loading || node.children !== null) return {}
+      return { nodes: { ...prev.nodes, [key]: { ...node, loading: true, error: null } } }
+    })
+    try {
+      const data = await request('listDirectory', { workspaceId, path: relativePath }, { signal: generation.signal })
+      if (disposed || generation.epoch !== treeEpoch) return
+      store.setState(prev => {
+        const node = prev.nodes[key]
+        if (node === undefined || node.kind === 'file') return {}
+        if (node.ignored && !prev.showIgnored) {
+          return { nodes: { ...prev.nodes, [key]: { ...node, loading: false, error: null } } }
+        }
+        const entries = Array.isArray(data?.entries) ? data.entries : []
+        const nodes = { ...prev.nodes }
+        const childKeys = []
+        for (const entry of entries) {
+          if (entry === null || typeof entry !== 'object') continue
+          if (typeof entry.name !== 'string' || typeof entry.path !== 'string') continue
+          if (entry.kind !== 'directory' && entry.kind !== 'file') continue
+          const childKey = nodeKey(workspaceId, entry.path)
+          const old = nodes[childKey]
+          nodes[childKey] = {
+            key: childKey,
+            workspaceId,
+            name: entry.name,
+            path: entry.path,
+            kind: entry.kind,
+            depth: node.depth + 1,
+            ignored: entry.kind === 'directory' && entry.ignored === true,
+            children: old?.children ?? null,
+            expanded: old?.expanded ?? false,
+            loading: old?.loading ?? false,
+            error: old?.error ?? null,
+          }
+          childKeys.push(childKey)
+        }
+        nodes[key] = { ...node, children: childKeys, loading: false, error: null }
+        return { nodes }
+      })
+    } catch (error) {
+      if (disposed || generation.epoch !== treeEpoch || error?.name === 'AbortError') return
+      store.setState(prev => {
+        const node = prev.nodes[key]
+        if (node === undefined) return {}
+        return { nodes: { ...prev.nodes, [key]: { ...node, loading: false, error: errorText(error) } } }
+      })
+    }
+  }
+
+  async function loadRoots(workspaces, generation) {
+    await runPool(workspaces, TREE_CONCURRENCY, workspace => loadChildren(workspace.id, '', generation))
+  }
+
+  function applyBootstrap(data) {
+    const rawWorkspaces = Array.isArray(data?.workspaces) ? data.workspaces : []
+    const workspaces = rawWorkspaces
+      .filter(item => item !== null && typeof item === 'object' && typeof item.id === 'string' && typeof item.path === 'string')
+      .map(item => ({
+        id: item.id,
+        title: typeof item.title === 'string' && item.title.length > 0 ? item.title : item.path,
+        path: item.path,
+      }))
+    const nodes = {}
+    for (const workspace of workspaces) {
+      const root = makeRootNode(workspace)
+      nodes[root.key] = root
+    }
+    const numericLimit = Number(data?.maxFileBytes)
+    const maxFileBytes = Number.isFinite(numericLimit) && numericLimit > 0 ? numericLimit : MAX_FILE_BYTES_FALLBACK
+    const numericLarge = Number(data?.largeFileBytes)
+    const largeFileBytes = Number.isFinite(numericLarge) && numericLarge > 0 ? numericLarge : LARGE_FILE_BYTES_FALLBACK
+    const ignoredDirectories = Array.isArray(data?.ignoredDirectories)
+      ? data.ignoredDirectories.filter(item => typeof item === 'string')
+      : []
+    store.setState({
+      workspaces,
+      nodes,
+      loading: false,
+      booted: true,
+      error: null,
+      maxFileBytes,
+      largeFileBytes,
+      ignoredDirectories,
+    })
+    booted = true
+    return workspaces
+  }
+
+  function boot() {
+    if (booted) return Promise.resolve()
+    if (bootPromise !== null) return bootPromise
+    bootPromise = (async () => {
+      const generation = beginTreeGeneration()
+      store.setState({ loading: true, error: null })
+      try {
+        const data = await request('bootstrap', {}, { signal: generation.signal })
+        if (disposed || generation.epoch !== treeEpoch) return
+        const workspaces = applyBootstrap(data)
+        await loadRoots(workspaces, generation)
+      } catch (error) {
+        if (disposed || generation.epoch !== treeEpoch || error?.name === 'AbortError') return
+        store.setState({ loading: false, error: errorText(error), booted: true })
+        booted = true
+      } finally {
+        bootPromise = null
+      }
+    })()
+    return bootPromise
+  }
+
+  function refresh() {
+    if (disposed) return Promise.resolve()
+    if (refreshPromise !== null) return refreshPromise
+    refreshPromise = (async () => {
+      const generation = beginTreeGeneration()
+      store.setState({ loading: true, error: null })
+      try {
+        const data = await request('bootstrap', {}, { signal: generation.signal })
+        if (disposed || generation.epoch !== treeEpoch) return
+        const workspaces = applyBootstrap(data)
+        await loadRoots(workspaces, generation)
+      } catch (error) {
+        if (disposed || generation.epoch !== treeEpoch || error?.name === 'AbortError') return
+        store.setState({ loading: false, error: errorText(error), booted: true })
+        booted = true
+      } finally {
+        refreshPromise = null
+      }
+    })()
+    return refreshPromise
+  }
+
+  function dispose() {
+    if (disposed) return
+    disposed = true
+    if (editorManager !== null) {
+      editorManager.dispose()
+      editorManager = null
+    }
+    editorOwners.clear()
+    treeEpoch += 1
+    if (treeAbort !== null) treeAbort.abort()
+    treeAbort = null
+    for (const controller of fileAborts.values()) controller.abort()
+    fileAborts.clear()
+    fileSequences.clear()
+    pendingRevealLines.clear()
+    pendingEditorFocus.clear()
+    pendingSearchMatches.clear()
+    ignoredSearchMatchIds.clear()
+    ignoredSearchFileIds.clear()
+    for (const timer of toastTimers.values()) clearTimeout(timer)
+    toastTimers.clear()
+    releasePathIndexRequested = false
+    pathIndexEpoch += 1
+    if (pathIndexTimer !== null) {
+      clearTimeout(pathIndexTimer)
+      pathIndexTimer = null
+    }
+    const state = store.getState()
+    if (state.pathIndex.files.length > 0 || state.pathIndex.status !== 'idle' || state.toasts.length > 0) {
+      store.setState({
+        toasts: [],
+        pathIndex: { ...state.pathIndex, status: 'idle', files: [], total: 0, building: false },
+      })
+    }
+    searchEpoch += 1
+    if (searchTimer !== null) {
+      clearTimeout(searchTimer)
+      searchTimer = null
+    }
+    if (searchFlushTimer !== null) {
+      clearTimeout(searchFlushTimer)
+      searchFlushTimer = null
+    }
+    if (searchAbort !== null) {
+      searchAbort.abort()
+      searchAbort = null
+    }
+  }
+
+  function toggleDirectory(key) {
+    const state = store.getState()
+    const node = state.nodes[key]
+    if (node === undefined || node.kind === 'file') return
+    if (node.expanded) {
+      setNode(key, { expanded: false })
+      return
+    }
+    setNode(key, { expanded: true })
+    if (node.children === null && !node.loading) {
+      const generation = { epoch: treeEpoch, signal: treeAbort?.signal }
+      void loadChildren(node.workspaceId, node.path, generation)
+    }
+  }
+
+  function retryNode(key) {
+    const node = store.getState().nodes[key]
+    if (node === undefined || node.kind === 'file') return Promise.resolve()
+    return loadChildren(node.workspaceId, node.path, { epoch: treeEpoch, signal: treeAbort?.signal })
+  }
+
+  function collapseAll() {
+    store.setState(prev => {
+      let changed = false
+      const nodes = { ...prev.nodes }
+      for (const [key, node] of Object.entries(nodes)) {
+        if (node.kind !== 'file' && node.expanded) {
+          nodes[key] = { ...node, expanded: false }
+          changed = true
+        }
+      }
+      return changed ? { nodes } : {}
+    })
+  }
+
+  function setShowIgnored(value) {
+    const showIgnored = Boolean(value)
+    store.setState(prev => {
+      if (showIgnored) return { showIgnored }
+      return { showIgnored, nodes: pruneHiddenIgnored(prev.nodes) }
+    })
+    storageSet(PREF_SHOW_IGNORED, showIgnored ? '1' : '0')
+  }
+
+  function toggleSidebar() {
+    let nextVisible = true
+    store.setState(prev => {
+      nextVisible = !prev.sidebarVisible
+      return { sidebarVisible: nextVisible }
+    })
+    storageSet(PREF_SIDEBAR, nextVisible ? '1' : '0')
+  }
+
+  function selectView(view) {
+    if (view !== 'explorer' && view !== 'search') return
+    const current = store.getState()
+    if (current.view === view) {
+      const nextVisible = !current.sidebarVisible
+      store.setState({ sidebarVisible: nextVisible })
+      storageSet(PREF_SIDEBAR, nextVisible ? '1' : '0')
+      return
+    }
+    store.setState({ view, sidebarVisible: true })
+    storageSet(PREF_SIDEBAR, '1')
+  }
+
+  function setSidebarWidth(value) {
+    store.setState({ sidebarWidth: clampSidebarWidth(value) })
+  }
+
+  function commitSidebarWidth() {
+    storageSet(PREF_WIDTH, store.getState().sidebarWidth)
+  }
+
+  function activateTab(id) {
+    if (!store.getState().tabs.some(tab => tab.id === id)) return
+    store.setState({ activeTabId: id })
+  }
+
+  function closeTabsNow(removeIds, preferredActive) {
+    const remove = removeIds instanceof Set ? removeIds : new Set(removeIds)
+    if (remove.size === 0) return
+    for (const id of remove) {
+      fileSequences.delete(id)
+      const controller = fileAborts.get(id)
+      if (controller !== undefined) {
+        controller.abort()
+        fileAborts.delete(id)
+      }
+      if (editorManager !== null) editorManager.closeTab(id)
+      editorOwners.delete(id)
+      pendingRevealLines.delete(id)
+      pendingEditorFocus.delete(id)
+      pendingSearchMatches.delete(id)
+    }
+    store.setState(prev => {
+      const tabs = prev.tabs.filter(tab => !remove.has(tab.id))
+      let activeTabId = prev.activeTabId
+      if (preferredActive !== undefined) {
+        activeTabId = tabs.some(tab => tab.id === preferredActive) ? preferredActive : null
+      } else if (activeTabId !== null && remove.has(activeTabId)) {
+        const originalIndex = prev.tabs.findIndex(tab => tab.id === activeTabId)
+        let replacement = null
+        for (let index = originalIndex + 1; index < prev.tabs.length; index += 1) {
+          if (!remove.has(prev.tabs[index].id)) { replacement = prev.tabs[index].id; break }
+        }
+        if (replacement === null) {
+          for (let index = originalIndex - 1; index >= 0; index -= 1) {
+            if (!remove.has(prev.tabs[index].id)) { replacement = prev.tabs[index].id; break }
+          }
+        }
+        activeTabId = replacement
+      }
+      if (tabs.length === 0) activeTabId = null
+      const files = { ...prev.files }
+      for (const id of remove) delete files[id]
+      return { tabs, activeTabId, files, pendingClose: null }
+    })
+  }
+
+  function requestClose(removeIds, preferredActive) {
+    const remove = removeIds instanceof Set ? removeIds : new Set(removeIds)
+    if (remove.size === 0) return
+    const state = store.getState()
+    const needsConfirm = [...remove].some(id => {
+      const file = state.files[id]
+      return file?.dirty === true || file?.saving === true
+    })
+    if (!needsConfirm) {
+      closeTabsNow(remove, preferredActive)
+      return
+    }
+    const pending = { ids: [...remove] }
+    if (preferredActive !== undefined) pending.preferredActive = preferredActive
+    store.setState({ pendingClose: pending })
+  }
+
+  function closeTab(id) {
+    if (!store.getState().tabs.some(tab => tab.id === id)) return
+    requestClose(new Set([id]))
+  }
+
+  function closeOtherTabs(id) {
+    const state = store.getState()
+    if (!state.tabs.some(tab => tab.id === id)) return
+    const otherIds = state.tabs.filter(tab => tab.id !== id).map(tab => tab.id)
+    if (otherIds.length === 0) return
+    requestClose(new Set(otherIds), id)
+  }
+
+  function closeAllTabs() {
+    const ids = store.getState().tabs.map(tab => tab.id)
+    if (ids.length === 0) return
+    requestClose(new Set(ids), null)
+  }
+
+  function confirmCloseTabs() {
+    const state = store.getState()
+    const pending = state.pendingClose
+    if (pending === null) return
+    if (pending.ids.some(id => state.files[id]?.saving === true)) return
+    closeTabsNow(new Set(pending.ids), pending.preferredActive)
+  }
+
+  function cancelCloseTabs() {
+    if (store.getState().pendingClose !== null) store.setState({ pendingClose: null })
+  }
+
+  function dismissSettledPendingClose() {
+    const state = store.getState()
+    const pending = state.pendingClose
+    if (pending === null) return
+    const unsettled = pending.ids.some(id => {
+      const file = state.files[id]
+      return file !== undefined && (file.saving === true || file.dirty === true)
+    })
+    if (!unsettled) store.setState({ pendingClose: null })
+  }
+
+  function resultToFile(data, state) {
+    if (data?.kind === 'text' && typeof data.text === 'string') {
+      const size = Number(data.size) || 0
+      return {
+        status: 'text',
+        text: data.text,
+        size,
+        mtimeMs: Number.isFinite(Number(data.mtimeMs)) ? Number(data.mtimeMs) : 0,
+        dirty: false,
+        saving: false,
+        saveError: null,
+        saveErrorCode: null,
+        editorReady: false,
+        editorError: null,
+        languageError: null,
+        large: size > state.largeFileBytes,
+      }
+    }
+    if (data?.kind === 'too-large') {
+      return {
+        status: 'too-large',
+        size: Number(data.size) || 0,
+        limit: Number(data.limit) || state.maxFileBytes,
+      }
+    }
+    if (data?.kind === 'binary') {
+      return {
+        status: 'binary',
+        size: Number(data.size) || 0,
+        reason: data.reason === 'unsupported-encoding' ? 'unsupported-encoding' : 'binary',
+      }
+    }
+    return { status: 'error', error: t('invalidFileResponse') }
+  }
+
+  async function prepareEditor(id, sequence, path, size, text) {
+    try {
+      const runtime = await loadEditorRuntime()
+      if (disposed) return
+      let current = store.getState()
+      if (fileSequences.get(id) !== sequence || !current.tabs.some(tab => tab.id === id)) return
+      const manager = ensureEditorManager(runtime)
+      const info = await manager.openTab({
+        id,
+        path,
+        doc: text,
+        large: size > current.largeFileBytes,
+      })
+      current = store.getState()
+      if (disposed || fileSequences.get(id) !== sequence || !current.tabs.some(tab => tab.id === id)) {
+        if (editorManager !== null && !editorOwners.has(id)) editorManager.closeTab(id)
+        return
+      }
+      editorOwners.set(id, sequence)
+      patchFile(id, {
+        editorReady: true,
+        editorError: null,
+        text: undefined,
+        languageError: info.languageError ?? null,
+        large: info.large === true,
+      })
+      applyPendingRevealLine(id)
+      applyPendingSearchMatch(id)
+    } catch (error) {
+      if (disposed || fileSequences.get(id) !== sequence || !store.getState().tabs.some(tab => tab.id === id)) return
+      patchFile(id, { editorReady: false, editorError: errorText(error) })
+    }
+  }
+
+  async function loadFile(id, workspaceId, relativePath) {
+    const sequence = fileSequence + 1
+    fileSequence = sequence
+    fileSequences.set(id, sequence)
+    const previous = fileAborts.get(id)
+    if (previous !== undefined) previous.abort()
+    const abort = new AbortController()
+    fileAborts.set(id, abort)
+    store.setState(prev => ({ files: { ...prev.files, [id]: { status: 'loading' } } }))
+    try {
+      const data = await request('readFile', { workspaceId, path: relativePath }, { signal: abort.signal })
+      if (disposed || fileSequences.get(id) !== sequence) return
+      let fileState = null
+      store.setState(prev => {
+        if (!prev.tabs.some(tab => tab.id === id)) return {}
+        fileState = resultToFile(data, prev)
+        return { files: { ...prev.files, [id]: fileState } }
+      })
+      if (fileState !== null && fileState.status === 'text') {
+        await prepareEditor(id, sequence, relativePath, fileState.size, fileState.text)
+        const current = store.getState()
+        if (fileSequences.get(id) === sequence && current.files[id]?.status === 'text') {
+          recordRecentFile(workspaceId, relativePath, relativePath.slice(relativePath.lastIndexOf('/') + 1))
+        }
+      }
+    } catch (error) {
+      if (disposed || fileSequences.get(id) !== sequence || error?.name === 'AbortError') return
+      store.setState(prev => {
+        if (!prev.tabs.some(tab => tab.id === id)) return {}
+        return { files: { ...prev.files, [id]: { status: 'error', error: errorText(error) } } }
+      })
+    } finally {
+      if (fileAborts.get(id) === abort) fileAborts.delete(id)
+    }
+  }
+
+  function retryEditor(id) {
+    const state = store.getState()
+    const tab = state.tabs.find(item => item.id === id)
+    const file = state.files[id]
+    if (tab === undefined || file === undefined || file.status !== 'text' || file.editorReady || file.editorError === null) {
+      return Promise.resolve()
+    }
+    if (editorManager !== null) {
+      editorManager.closeTab(id)
+      editorOwners.delete(id)
+    }
+    const sequence = fileSequence + 1
+    fileSequence = sequence
+    fileSequences.set(id, sequence)
+    patchFile(id, { editorError: null, saving: false, saveError: null, saveErrorCode: null })
+    return prepareEditor(id, sequence, tab.path, file.size, typeof file.text === 'string' ? file.text : '')
+  }
+
+  function reportEditorError(id, message) {
+    const state = store.getState()
+    const file = state.files[id]
+    if (file === undefined || !state.tabs.some(item => item.id === id)) return
+    let fallbackText = typeof file.text === 'string' ? file.text : ''
+    if (editorManager !== null) {
+      const currentText = editorManager.getText(id)
+      if (typeof currentText === 'string') fallbackText = currentText
+      editorManager.closeTab(id)
+      editorOwners.delete(id)
+    }
+    pendingRevealLines.delete(id)
+    pendingEditorFocus.delete(id)
+    pendingSearchMatches.delete(id)
+    patchFile(id, { editorReady: false, editorError: message, text: fallbackText })
+  }
+
+  async function saveTab(id) {
+    const state = store.getState()
+    const tab = state.tabs.find(item => item.id === id)
+    const file = state.files[id]
+    if (tab === undefined || file === undefined || file.status !== 'text') return false
+    if (file.editorReady !== true || file.saving === true || file.dirty !== true) return false
+    if (editorManager === null) return false
+    const manager = editorManager
+    const snapshot = manager.getSnapshot(id)
+    const text = manager.getText(id)
+    if (snapshot === null || typeof text !== 'string') return false
+    patchFile(id, { saving: true, saveError: null, saveErrorCode: null })
+    try {
+      const data = await request('saveFile', {
+        workspaceId: tab.workspaceId,
+        path: tab.path,
+        text,
+        expectedMtimeMs: file.mtimeMs,
+      })
+      if (disposed) return false
+      const current = store.getState()
+      if (!current.tabs.some(item => item.id === id) || current.files[id] === undefined) return false
+      manager.markSaved(id, snapshot)
+      patchFile(id, {
+        saving: false,
+        saveError: null,
+        saveErrorCode: null,
+        mtimeMs: Number.isFinite(Number(data?.mtimeMs)) ? Number(data.mtimeMs) : file.mtimeMs,
+        size: Number.isFinite(Number(data?.size)) ? Number(data.size) : file.size,
+      })
+      dismissSettledPendingClose()
+      return true
+    } catch (error) {
+      if (disposed) return false
+      patchFile(id, {
+        saving: false,
+        saveError: errorText(error),
+        saveErrorCode: typeof error?.code === 'string' ? error.code : null,
+      })
+      return false
+    }
+  }
+
+  async function openFile(node) {
+    if (disposed || node === null || typeof node !== 'object') return
+    if (node.kind !== 'file' || typeof node.workspaceId !== 'string' || typeof node.path !== 'string') return
+    const id = nodeKey(node.workspaceId, node.path)
+    const state = store.getState()
+    const workspace = state.workspaces.find(item => item.id === node.workspaceId)
+    const workspaceTitle = workspace?.title ?? node.workspaceId
+    if (!state.tabs.some(tab => tab.id === id)) {
+      const tab = {
+        id,
+        workspaceId: node.workspaceId,
+        workspaceTitle,
+        path: node.path,
+        name: node.name,
+      }
+      store.setState(prev => ({ tabs: [...prev.tabs, tab], activeTabId: id }))
+    } else {
+      store.setState({ activeTabId: id })
+    }
+    const current = store.getState().files[id]
+    if (current !== undefined && current.status !== 'error') {
+      if (current.status === 'text') recordRecentFile(node.workspaceId, node.path, node.name)
+      return
+    }
+    await loadFile(id, node.workspaceId, node.path)
+  }
+
+  return {
+    boot,
+    refresh,
+    dispose,
+    toggleDirectory,
+    retryNode,
+    collapseAll,
+    setShowIgnored,
+    toggleSidebar,
+    selectView,
+    setSidebarWidth,
+    commitSidebarWidth,
+    openFile,
+    openQuickFile,
+    jumpToLine,
+    loadPathIndex,
+    prefetchPathIndex,
+    releasePathIndex,
+    refreshPathIndex,
+    openSearchMatch,
+    getEditorSelection,
+    setSearchField,
+    toggleSearchOption,
+    setSearchPanelOption,
+    openSearchPanel,
+    focusSearchInput,
+    runSearch,
+    clearSearchResults,
+    toggleSearchWorkspace,
+    toggleSearchFile,
+    setAllSearchCollapsed,
+    ignoreSearchMatch,
+    replaceSearchMatch,
+    replaceSearchFile,
+    requestReplaceAll,
+    cancelReplaceAll,
+    confirmReplaceAll,
+    openTreeContextMenu,
+    closeTreeContextMenu,
+    beginCreateInline,
+    beginRenameInline,
+    setInlineEditValue,
+    cancelInlineEdit,
+    confirmInlineEdit,
+    requestDeleteEntry,
+    cancelDelete,
+    confirmDelete,
+    copyNodePath,
+    revealTreeNode,
+    openEditorSettings,
+    closeEditorSettings,
+    setEditorPreference,
+    openExternalEditor,
+    searchInFolder,
+    clearSearchScope,
+    refreshWorkspaceTree,
+    collapseWorkspaceTree,
+    clearFileNotice,
+    dismissToast,
+    activateTab,
+    closeTab,
+    closeOtherTabs,
+    closeAllTabs,
+    confirmCloseTabs,
+    cancelCloseTabs,
+    saveTab,
+    retryEditor,
+    reportEditorError,
+    notifyEditorMounted,
+    getEditorManager: () => editorManager,
+    setEditorLocale,
+    setDarkMode,
+    loadQuickOpenRuntime,
+    getState: store.getState,
+    subscribe: store.subscribe,
+    t,
+  }
+}

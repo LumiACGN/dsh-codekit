@@ -259,30 +259,78 @@ const fakeEditor = path.join(fixtureRoot, 'My Editor.exe')
 await fs.writeFile(fakeEditor, '', 'utf8')
 const editorService = createFileOpsService(ctx, {
   indexService,
+  externalEditorPath: fakeEditor,
   electronShell: null,
   launchEditor: async payload => {
     launched = payload
     return { ok: true }
   },
 })
+// 客户端不得通过 HTTP 传入任意可执行文件路径
+await assert.rejects(
+  editorService.openExternal({ workspaceId: 'ws-a', relativePath: 'src/index.js', editorPath: fakeEditor }),
+  error => error.code === 'editor-path-not-allowed' && error.status === 400,
+)
+await assert.rejects(
+  editorService.externalEditorInfo({ editorPath: fakeEditor }),
+  error => error.code === 'editor-path-not-allowed' && error.status === 400,
+)
+// 宿主侧可信配置可通过 configured / auto 使用
 const editorResult = await editorService.openExternal({
   workspaceId: 'ws-a',
   relativePath: 'src/index.js',
-  editorPath: fakeEditor,
+  preference: 'configured',
 })
 assert.equal(editorResult.editor, 'My Editor')
 assert.equal(launched.executable, await fs.realpath(fakeEditor))
 assert.equal(launched.file, await fs.realpath(path.join(workspacePath, 'src', 'index.js')))
+const editorInfo = await editorService.externalEditorInfo({})
+assert.equal(editorInfo.config.configured, true)
+assert.equal(editorInfo.config.valid, true)
+assert.equal(editorInfo.config.label, 'My Editor')
 await assert.rejects(
-  editorService.openExternal({ workspaceId: 'ws-a', relativePath: 'src/index.js', editorPath: path.join(fixtureRoot, 'missing.exe') }),
+  editorService.openExternal({ workspaceId: 'ws-a', relativePath: 'src/index.js', preference: 'invalid-editor' }),
+  error => error.code === 'editor-invalid',
+)
+const missingConfigured = createFileOpsService(ctx, {
+  indexService,
+  externalEditorPath: path.join(fixtureRoot, 'missing.exe'),
+  electronShell: null,
+})
+await assert.rejects(
+  missingConfigured.openExternal({ workspaceId: 'ws-a', relativePath: 'src/index.js', preference: 'configured' }),
   error => error.code === 'editor-not-found',
 )
+// Windows 目录 reveal 使用 explorerTarget 转义而非裸路径
 if (process.platform === 'win32') {
+  const explorerArgs = []
+  const explorerService = createFileOpsService(ctx, {
+    indexService,
+    platform: 'win32',
+    desktopService: null,
+    electronShell: null,
+    spawnImpl: (_cmd, args) => {
+      explorerArgs.push(args)
+      const listeners = new Map()
+      return {
+        stderr: { setEncoding() {}, on() {}, destroy() {} },
+        on(event, fn) { listeners.set(event, fn) },
+        unref() {},
+      }
+    },
+    launchWaitMs: 0,
+  })
+  const commaDir = path.join(workspacePath, 'dir, a=b')
+  await fs.mkdir(commaDir, { recursive: true })
+  await explorerService.reveal({ workspaceId: 'ws-a', relativePath: 'dir, a=b' })
+  assert.ok(explorerArgs[0][0].startsWith('file:///'), 'Windows 目录 reveal 应使用 file URI')
+  assert.ok(explorerArgs[0][0].includes('%2C') && explorerArgs[0][0].includes('%3D'))
+
   const cmdPath = path.join(fixtureRoot, 'code.cmd')
   await fs.writeFile(cmdPath, '@echo off\r\n', 'utf8')
   await assert.rejects(validateEditorExecutable(cmdPath, { platform: 'win32' }), error => error.code === 'editor-invalid')
   await assert.rejects(
-    editorService.openExternal({ workspaceId: 'ws-a', relativePath: 'docs', editorPath: fakeEditor }),
+    editorService.openExternal({ workspaceId: 'ws-a', relativePath: 'docs', preference: 'configured' }),
     error => error.code === 'not-a-file',
   )
 
@@ -304,12 +352,40 @@ if (process.platform === 'win32') {
     electronShell: null,
     launchEditor: async payload => { launched = payload; return { ok: true } },
   })
-  const autoResult = await autoService.openExternal({ workspaceId: 'ws-a', relativePath: 'src/index.js' })
+  const autoResult = await autoService.openExternal({ workspaceId: 'ws-a', relativePath: 'src/index.js', preference: 'auto' })
   assert.equal(autoResult.editor, 'Visual Studio Code')
   assert.equal(launched.executable, await fs.realpath(path.join(vsCodeDir, 'Code.exe')))
-  const info = await autoService.externalEditorInfo({ editorPath: '' })
+  const info = await autoService.externalEditorInfo({})
   assert.ok(info.detected.some(editor => editor.id === 'vscode'))
-  assert.equal(info.manual.valid, true)
+  assert.equal(info.config.configured, false)
+  // 显式指定未安装的编辑器不得静默回退
+  await assert.rejects(
+    autoService.openExternal({ workspaceId: 'ws-a', relativePath: 'src/index.js', preference: 'cursor' }),
+    error => error.code === 'editor-not-found',
+  )
+}
+
+// 硬链接重命名必须拒绝为 already-exists，而不是误判为大小写重命名
+{
+  const hlOrig = path.join(workspacePath, 'hardlink-a.txt')
+  const hlAlias = path.join(workspacePath, 'hardlink-b.txt')
+  await fs.writeFile(hlOrig, 'hardlink content\n', 'utf8')
+  let linkReady = false
+  try {
+    await fs.link(hlOrig, hlAlias)
+    linkReady = true
+  } catch {
+    // 某些文件系统不支持硬链接时跳过。
+  }
+  if (linkReady) {
+    await assert.rejects(
+      service.renameEntry({ workspaceId: 'ws-a', relativePath: 'hardlink-a.txt', newName: 'hardlink-b.txt' }),
+      error => error.code === 'already-exists',
+      '硬链接同名冲突不得被误判为大小写重命名',
+    )
+    assert.equal(await fs.readFile(hlOrig, 'utf8'), 'hardlink content\n')
+    assert.equal(await fs.readFile(hlAlias, 'utf8'), 'hardlink content\n')
+  }
 }
 
 // ------------------------------------------------------------ HTTP 动作映射
@@ -319,6 +395,11 @@ function makeRequest(action, payload) {
   return {
     method: 'POST',
     url: `/dsh-codekit/api/${action}`,
+    headers: {
+      'content-type': 'application/json',
+      'x-dsh-codekit': '1',
+      'sec-fetch-site': 'same-origin',
+    },
     async *[Symbol.asyncIterator]() { yield Buffer.from(text, 'utf8') },
   }
 }
