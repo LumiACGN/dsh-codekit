@@ -17,7 +17,7 @@ export const XTERM_CSS = xtermCss
 export const DEFAULT_SCROLLBACK = 1200
 
 const LIGHT_THEME = {
-  background: '#ffffff',
+  background: 'rgba(0, 0, 0, 0)',
   foreground: '#1a1d21',
   cursor: '#4176e6',
   cursorAccent: '#ffffff',
@@ -41,7 +41,7 @@ const LIGHT_THEME = {
 }
 
 const DARK_THEME = {
-  background: '#151517',
+  background: 'rgba(0, 0, 0, 0)',
   foreground: '#e4e7ec',
   cursor: '#7aaaff',
   cursorAccent: '#151517',
@@ -86,6 +86,7 @@ export function createTerminalInstance(container, options = {}) {
     : DEFAULT_SCROLLBACK
 
   const term = new Terminal({
+    allowTransparency: true,
     scrollback,
     cursorBlink: true,
     allowProposedApi: false,
