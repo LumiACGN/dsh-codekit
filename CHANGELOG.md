@@ -2,6 +2,10 @@
 
 本文档记录 `@lumiacgn/dsh-codekit` 自初始公开提交以来的各版本变更（依据 Git 提交与发布标签整理）。
 
+## 0.9.4 (2026-12-31)
+
+- **修复 `Alt+\` 快捷键失效**：移除 `codekit.open` 中不被 DSH 支持的 `web:linux` 默认快捷键声明，避免 DSH `0.4.0-rc.2` 在注册阶段抛出 `Unsupported Web shortcut: codekit.open`，恢复桌面端 `Alt+\`（macOS 为 `Option+\`）打开 / 切到「代码工作台」及右侧引导入口的快捷键提示；Linux Web 端该命令不再预置默认键位。
+
 ## 0.9.3 (2026-12-31)
 
 - **背景跟随 DSH 宿主主题**：`src/client/styles.js` 将浅/暗两套表面、边框与交互令牌接入 DSH 原生语义变量（`--dsw-alias-bg-base`、`--dsw-alias-interactive-bg-hover` / `active`、`--dsw-specific-menu` / `--dsw-alias-bg-layer-2`、`--dsw-alias-border-l1` / `l2`），保留原有色值作为 fallback；在 `dsh-theme-ruruka` 等将 `--dsw-alias-bg-base` 设为 `transparent` 的主题下自动透出右侧分屏底色。
